@@ -28,7 +28,8 @@ func createProducts(ctx context.Context) error {
 	})
 }
 
-func TestReadCatalogDoesNotWriteProducts(t *testing.T) {
+func catalog(t *testing.T) (*laraveltest.Client, []reader.Record) {
+	t.Helper()
 	client := laraveltest.New(t, laravel.Options{
 		Drivers:    []db.Driver{sqlite.Driver},
 		Migrations: []db.Migration{{Name: "create_products", Run: createProducts}},
@@ -39,15 +40,11 @@ func TestReadCatalogDoesNotWriteProducts(t *testing.T) {
 	}), laraveltest.RefreshDatabase)
 	ctx := client.Context()
 
-	products := []db.Values{
-		{"store_id": "magaza-1", "supplier_id": "acme", "sku": "A-01", "price_minor": 12950, "stock": 8},
-		{"store_id": "magaza-1", "supplier_id": "acme", "sku": "C-03", "price_minor": 4500, "stock": 2},
-		{"store_id": "magaza-1", "supplier_id": "acme", "sku": "Z-99", "price_minor": 9000, "stock": 7},
-	}
+	products := initialProducts()
 	if err := db.Table("products").Insert(ctx, products...); err != nil {
 		t.Fatal(err)
 	}
-	rows := []reader.Record{
+	return client, []reader.Record{
 		product("A-01", "139,50", "8"),
 		product("0007", "24,90", "3"),
 		product("C-03", "45,00", "2"),
@@ -55,6 +52,11 @@ func TestReadCatalogDoesNotWriteProducts(t *testing.T) {
 		product("E-05", "30,00", "4"),
 		product("E-05", "32,00", "4"),
 	}
+}
+
+func TestReadCatalogDoesNotWriteProducts(t *testing.T) {
+	client, rows := catalog(t)
+	ctx := client.Context()
 
 	src := readertest.New(rows...)
 	before := totalChanges(t, ctx)
@@ -74,9 +76,24 @@ func TestReadCatalogDoesNotWriteProducts(t *testing.T) {
 			t.Errorf("record %d changed during reading: %+v", i+1, row)
 		}
 	}
+	assertUnchanged(t, client, before)
+}
+
+func initialProducts() []db.Values {
+	return []db.Values{
+		{"store_id": "magaza-1", "supplier_id": "acme", "sku": "A-01", "price_minor": 12950, "stock": 8},
+		{"store_id": "magaza-1", "supplier_id": "acme", "sku": "C-03", "price_minor": 4500, "stock": 2},
+		{"store_id": "magaza-1", "supplier_id": "acme", "sku": "Z-99", "price_minor": 9000, "stock": 7},
+	}
+}
+
+func assertUnchanged(t *testing.T, client *laraveltest.Client, before int64) {
+	t.Helper()
+	ctx := client.Context()
 	if changes := totalChanges(t, ctx) - before; changes != 0 {
 		t.Errorf("reading wrote %d rows", changes)
 	}
+	products := initialProducts()
 	client.AssertDatabaseCount("products", len(products))
 	for _, product := range products {
 		client.AssertDatabaseHas("products", product)
