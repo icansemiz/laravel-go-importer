@@ -60,11 +60,7 @@ func (im *Importer) Read(ctx context.Context, src reader.Reader, visit func(read
 	if src == nil {
 		return errors.New("importer: missing reader")
 	}
-	defer func() {
-		if closeErr := src.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("importer: close reader: %w", closeErr))
-		}
-	}()
+	defer func() { err = closeReader(src, err) }()
 	if visit == nil {
 		return errors.New("importer: missing visitor")
 	}
@@ -96,4 +92,11 @@ func (im *Importer) Read(ctx context.Context, src reader.Reader, visit func(read
 			return fmt.Errorf("importer: visit record %d: %w", number, err)
 		}
 	}
+}
+
+func closeReader(src reader.Reader, err error) error {
+	if closeErr := src.Close(); closeErr != nil {
+		return errors.Join(err, fmt.Errorf("importer: close reader: %w", closeErr))
+	}
+	return err
 }

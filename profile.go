@@ -134,6 +134,12 @@ func (m *Mapper[T]) Read(ctx context.Context, src reader.Reader, visit func(Resu
 // Map converts one record and runs Laravel validation on the complete input.
 // Check Issues before using Value. A non-nil error means the rules could not run.
 func (m *Mapper[T]) Map(ctx context.Context, row reader.Record) (Result[T], error) {
+	return m.mapInto(ctx, row, new(T))
+}
+
+// Preview needs the converted key even when an unrelated field fails. Keep
+// partially populated inputs private and never return them as successful rows.
+func (m *Mapper[T]) mapInto(ctx context.Context, row reader.Record, input *T) (Result[T], error) {
 	result := Result[T]{Position: row.Position}
 	if m == nil || len(m.fields) == 0 {
 		return result, errors.New("importer: bind a profile before mapping")
@@ -141,7 +147,6 @@ func (m *Mapper[T]) Map(ctx context.Context, row reader.Record) (Result[T], erro
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	var input T
 	for _, b := range m.fields {
 		value, ok := row.Fields[b.source]
 		if !ok && b.field.fallback != nil {
@@ -152,14 +157,14 @@ func (m *Mapper[T]) Map(ctx context.Context, row reader.Record) (Result[T], erro
 			result.Issues = append(result.Issues, Issue{b.source, b.target, "missing_field", "Source field is missing."})
 		case value.Kind == reader.Null:
 			result.Issues = append(result.Issues, Issue{b.source, b.target, "null_field", "Source field is null."})
-		case b.field.assign(&input, value) != nil:
+		case b.field.assign(input, value) != nil:
 			result.Issues = append(result.Issues, Issue{b.source, b.target, "invalid_" + b.target, "Value could not be converted."})
 		}
 	}
 	if len(result.Issues) > 0 {
 		return result, nil
 	}
-	failed, err := validation.Validate(ctx, &input)
+	failed, err := validation.Validate(ctx, input)
 	if err != nil {
 		return result, fmt.Errorf("importer: validate record %d: %w", row.Position.Number, err)
 	}
@@ -170,7 +175,7 @@ func (m *Mapper[T]) Map(ctx context.Context, row reader.Record) (Result[T], erro
 		})
 	}
 	if len(result.Issues) == 0 {
-		result.Value = input
+		result.Value = *input
 	}
 	return result, nil
 }

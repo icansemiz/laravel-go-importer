@@ -158,8 +158,8 @@ func (c *checkedInput) Rules() validation.Rules {
 	})))
 }
 
-func TestValidationExecutionErrorStopsStream(t *testing.T) {
-	ctx := newApp(t).Context()
+func checkedMapper(t *testing.T) *importer.Mapper[checkedInput] {
+	t.Helper()
 	profile := importer.Profile[checkedInput]{
 		"name": importer.Assign(transform.String(), func(c *checkedInput, v string) { c.Name = v }),
 	}
@@ -167,9 +167,15 @@ func TestValidationExecutionErrorStopsStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return mapper
+}
+
+func TestValidationExecutionErrorStopsStream(t *testing.T) {
+	ctx := newApp(t).Context()
+	mapper := checkedMapper(t)
 	src := readertest.New(reader.Record{Fields: map[string]reader.Value{"person": {Raw: "Ada"}}})
 	src.CloseErr = errors.New("close failed")
-	err = mapper.Read(ctx, src, func(importer.Result[checkedInput]) error {
+	err := mapper.Read(ctx, src, func(importer.Result[checkedInput]) error {
 		t.Fatal("operational failure reported as a row issue")
 		return nil
 	})

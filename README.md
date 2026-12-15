@@ -4,9 +4,10 @@ A community package for [Laravel for Go](https://github.com/laravel/go).
 Read records from a custom source in a request, console command or job using
 one application-scoped importer.
 
-**Development status** — The Laravel service, reader contract, typed mapping,
-conversions and Laravel validation are available locally. Built-in file readers,
-change previews and database writes are planned. This package has no published release.
+**Development status** — Read, map and validate records, preview differences
+in memory, then approve changes through application-supplied callbacks.
+Built-in file readers and persistent staging are planned. This package has
+no published release.
 
 ## Try it locally
 
@@ -184,6 +185,81 @@ A custom converter is a function with signature `func(reader.Value) (V, error)`.
 Pair it with a setter accepting the same type `V` in `importer.Assign`. Keep
 I/O in the application or in Laravel rules so operational errors can stop the
 stream.
+
+## Preview changes before approval
+
+Use `importer.Preview` with a bound mapper and a scoped `Target`. The current
+implementation keeps the plan in memory for small inputs. Set a record limit
+appropriate for your process. A batch size limits target reads and writes,
+while the preview retains data proportional to the input.
+
+This example uses the product profile above. The application supplies a
+`load` function and a `write` function bound to the same authorized store
+and supplier. See the [Laravel SQLite example](integration/preview_test.go)
+for both callbacks, transaction handling and conflict checks.
+
+```go
+target := importer.Target[ProductInput, string]{
+    Key: func(p ProductInput) (string, bool) { return p.SKU, p.SKU != "" },
+    Load: load,
+    Write: write,
+    BatchSize: 500,
+}
+plan, err := importer.Preview(ctx, mapper, src, target)
+if err != nil {
+    return err
+}
+summary := plan.Summary()
+changes := plan.Changes(0, 25)
+rejected := plan.Errors(0, 25)
+```
+
+The preview closes the entire source before looking up target rows. It never
+calls `Write`. A read, close, rule execution or lookup failure returns no plan.
+For each page, pass the last item's `Position.Number` as the next cursor.
+Changes include the scoped key, source position, new-record flag, before and
+after values, and sorted names of changed fields. Each rejected record counts
+once, even if it has several issues.
+
+The [six-record example](integration/preview_test.go) has the following outcome
+after the application explicitly approves the valid rows.
+
+| Preview | Read | New | Changed | Unchanged | Rejected | Writes on approval |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| First pass | 6 | 1 | 1 | 1 | 3 | 2 |
+| Same input again | 6 | 0 | 0 | 3 | 3 | 0 |
+
+### Identity and comparison
+
+- Derive the key from converted identity fields. Return false for an unusable
+  identity. The key function also sees partial inputs when another field failed
+  conversion. All occurrences of a repeated key are rejected, even across batches.
+- Use strings, booleans, integers, or arrays and structs of these types as keys.
+  A struct key preserves the boundaries of composite identifiers. Match your
+  database's uniqueness rules in the application.
+- Use flat exported fields named by the profile's JSON keys. Preview supports
+  strings, booleans, integers, Laravel decimals and Go times. Decimals compare
+  by amount and timestamps by instant. Unmanaged fields are excluded from both
+  snapshots. Keys absent from the source never cause deletions.
+
+### Approval and conflicts
+
+1. Show the proposed changes and errors to the authorized user. Keep the plan
+   private to the application and its original scope. Omitting `Write` makes it
+   read-only.
+2. On approval, call `plan.Apply(ctx)`. Rejected records block the entire write
+   with `importer.ErrRejectedRows`. Use `plan.ApplyValid(ctx)` only if the user
+   explicitly accepts skipping every rejected record.
+3. The plan rechecks each batch against its snapshot. The application writer
+   must also check the previous values and unique keys **inside its transaction**,
+   returning `importer.ErrTargetChanged` on a conflict. Update only managed
+   fields. A failed batch must be rolled back by the writer.
+4. Inspect `Written`, `Remaining` and the returned error. Earlier committed
+   batches survive a later failure. Once a write attempt starts the plan is
+   single-use, even across concurrent calls. Build a fresh preview to recover.
+
+Plans are local to the current process. Persistent staging, expiration and
+cross-process approval are planned separately.
 
 ## Local checks
 
