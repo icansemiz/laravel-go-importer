@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -157,4 +158,51 @@ func TestMappedCatalogRetainsBothDuplicateRows(t *testing.T) {
 		t.Fatalf("valid=%+v, rejected=%v", valid, rejected)
 	}
 	assertUnchanged(t, client, before)
+}
+
+func FuzzProductMapping(f *testing.F) {
+	f.Add("Ürün Kodu", " 0007 ", "24,90", "2")
+	f.Add("sku", "A", "90071992547409,93", "-1")
+	f.Add("", "B", "0", "0")
+	f.Add("price", "C", "1,0", "3")
+	app := fileApp(f, filepath.Join(f.TempDir(), "mapping.sqlite"))
+	defer app.Close()
+	fixed := catalogMapper(f)
+	f.Fuzz(func(t *testing.T, column, sku, price, stock string) {
+		if len(column)+len(sku)+len(price)+len(stock) > 64<<10 {
+			return
+		}
+		mapping := map[string]string{column: "sku", "price": "price_minor", "quantity": "stock"}
+		mapper, err := productProfile().Bind(mapping)
+		if strings.TrimSpace(column) == "" || len(mapping) != 3 {
+			if err == nil {
+				t.Fatal("accepted a blank or conflicting column")
+			}
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := app.Context(t.Context())
+		row := product(sku, price, stock)
+		want, err := fixed.Map(ctx, row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		code := row.Fields["code"]
+		delete(row.Fields, "code")
+		row.Fields[column] = code
+		got, err := mapper.Map(ctx, row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, issue := range want.Issues {
+			if issue.Source == "code" {
+				want.Issues[i].Source = column
+			}
+		}
+		if got.Value != want.Value || !slices.Equal(got.Issues, want.Issues) || len(got.Issues) > 0 && got.Value != (productInput{}) {
+			t.Fatal("renaming a source column changed the mapped value or issues")
+		}
+	})
 }

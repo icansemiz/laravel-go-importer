@@ -22,11 +22,16 @@ import (
 
 func fileApp(t testing.TB, path string) *laravel.App {
 	t.Helper()
+	return databaseApp(t, "sqlite:"+path, sqlite.Driver, nil)
+}
+
+func databaseApp(t testing.TB, url string, driver db.Driver, listen db.Listener) *laravel.App {
+	t.Helper()
 	cfg := laraveltest.Config()
-	cfg.Database.URL = "sqlite:" + path
+	cfg.Database.URL = url
 	app, err := laravel.New(laravel.Options{
 		Config: cfg, Env: config.NewEnv(nil),
-		Drivers: []db.Driver{sqlite.Driver}, Packages: []laravel.Package{importer.New()},
+		Drivers: []db.Driver{driver}, QueryListener: listen, Packages: []laravel.Package{importer.New()},
 	})
 	if err != nil {
 		t.Fatal(err)

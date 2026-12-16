@@ -36,6 +36,9 @@ func TestDependencyBoundaries(t *testing.T) {
 		}
 	}
 	for _, dep := range dependencies(core) {
+		if dep == "go.laravel.com/db/mysql" || dep == "go.laravel.com/db/postgres" {
+			t.Errorf("the importer pulls in a server driver: %s", dep)
+		}
 		if dep == example || strings.HasPrefix(dep, contract+"/") {
 			t.Errorf("the importer pulls in a concrete reader or test helper: %s", dep)
 		}

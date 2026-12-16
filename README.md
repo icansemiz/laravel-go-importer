@@ -9,8 +9,9 @@ from that source as often as needed. Each report can apply a different mapping,
 transformations, defaults, Laravel validation rules and an optional duplicate
 key. The application owns comparisons with business data and all destination writes.
 
-**Development status** — CSV is the first built-in file reader. SQLite is the
-tested database. The first release is still in development.
+**Development status** — CSV is the first built-in file reader. The first
+release is in development. Staging and reports use the application's Laravel
+database connection. See the [tested database versions](#database-tests).
 
 | Task | API |
 | --- | --- |
@@ -403,14 +404,58 @@ Tests use isolated in-memory and file-backed SQLite databases, including
 service is required. Run the example command separately because the root
 `./...` pattern stops at nested module boundaries.
 
-To measure staging and report pagination for 10,000, 100,000 and 1,000,000
-generated records, run the [SQLite benchmark](integration/stream_test.go).
+### Database tests
+
+The application chooses its database driver. The server drivers below are
+imported by the integration tests only. SQLite runs by default.
+
+| Tested server or library | Laravel driver | Optional test environment variable |
+| --- | --- | --- |
+| SQLite 3.54.1 | `sqlite.Driver` | None |
+| PostgreSQL 16.16 | `postgres.Driver` | `IMPORTER_TEST_POSTGRES_URL` |
+| MySQL 8.4.13 | `mysql.Driver` | `IMPORTER_TEST_MYSQL_URL` |
+| MariaDB 11.8.6 | `mysql.Driver` | `IMPORTER_TEST_MARIADB_URL` |
+
+For each server you want to test, supply a URL using its `postgres://`,
+`mysql://` or `mariadb://` scheme. Use an empty disposable database with a
+name such as `importer_test_suite` and an account limited to that database.
+The suite checks the name and visible tables before running migrations.
+It leaves the schema and synthetic records in place. Provision a fresh
+database for each run. Keep these variables unset during regular development.
+
+```sh
+go test -race -count=1 -v ./integration -run '^TestImporterDatabases$'
+```
+
+The [database suite](integration/databases_test.go) checks migrations,
+cleanup after a broken CSV and imports from 1, 4 and 8 concurrent suppliers.
+Each supplier sends 1,000 records, including 250 invalid rows. The first
+and last share a SKU. The tests verify scope isolation, leading zeros and
+an exact monetary value above 2⁵³ in minor units. Inserts use at most
+140 records per statement (980 bound values). Large fields may still hit
+a server's packet limit.
+
+The [customer example](integration/customers_test.go) stages the columns
+`ref,full_name,display_name` once. One report maps `full_name` to `name`.
+The other uses `display_name` and flags an empty value. Both reports stay
+readable and the original fields remain intact. This example needs only
+the importer migrations.
+
+### SQLite benchmarks
 
 ```sh
 go test ./integration -run '^$' -bench '^BenchmarkStageAndPage$' -benchtime=1x
+go test ./integration -run '^$' -bench '^BenchmarkCSVPipeline$' -benchtime=1x -count=3 -v
 ```
 
-Each run creates a temporary database, stages generated records, prepares
-one report with a duplicate spanning the first and last records, and pages
-through all results. Allow space for both source and report rows. Go removes
-the benchmark database after a normal run.
+The [generated reader benchmark](integration/stream_test.go) uses valid
+rows. The [CSV benchmark](integration/benchmark_test.go) generates files of
+10,000, 100,000 and 1,000,000 rows with 25% invalid stock values. Every run
+starts with a fresh SQLite database. It times file parsing and staging,
+report preparation with duplicate detection, and reading every report page.
+File generation and migrations are outside the timer.
+
+The CSV benchmark counts Laravel query events and samples Go heap allocations
+and SQLite file sizes every 100 queries and at completion. Samples may miss
+short peaks. Allow temporary disk space for the CSV, the staged source, the
+report and SQLite side files. The benchmarks clean up after a normal run.
