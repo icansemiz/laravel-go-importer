@@ -63,11 +63,37 @@ type Plan[T any, K comparable] struct {
 }
 
 type candidate[T any, K comparable] struct {
-	position reader.Position
-	key      K
-	keyed    bool
-	value    T
-	issues   []Issue
+	Position reader.Position
+	Key      K
+	Keyed    bool
+	Value    T
+	Issues   []Issue
+}
+
+func (p *Plan[T, K]) convert(ctx context.Context, mapper *Mapper[T], row reader.Record) (candidate[T, K], error) {
+	var input T
+	result, err := mapper.mapInto(ctx, row, &input)
+	if err != nil {
+		return candidate[T, K]{}, err
+	}
+	value := p.fields.Project(input)
+	key, ok := p.target.Key(value)
+	if !ok {
+		result.Issues = append(result.Issues, Issue{Code: "invalid_key", Message: "Record has no usable key."})
+	}
+	return candidate[T, K]{row.Position, key, ok, value, result.Issues}, nil
+}
+
+func (p *Plan[T, K]) reject(row candidate[T, K], repeated bool) bool {
+	if repeated {
+		row.Issues = append(row.Issues, Issue{Code: "duplicate_key", Message: "Key occurs more than once in this source."})
+	}
+	if len(row.Issues) == 0 {
+		return false
+	}
+	p.rejected = append(p.rejected, Rejection{row.Position, row.Issues})
+	p.summary.Rejected++
+	return true
 }
 
 // Preview consumes and closes src before querying the target. It never writes.
@@ -88,19 +114,14 @@ func Preview[T any, K comparable](ctx context.Context, mapper *Mapper[T], src re
 	var rows []candidate[T, K]
 	counts := make(map[K]int)
 	err = im.Read(ctx, src, func(row reader.Record) error {
-		var input T
-		result, err := mapper.mapInto(ctx, row, &input)
+		item, err := plan.convert(ctx, mapper, row)
 		if err != nil {
 			return err
 		}
-		value := fields.Project(input)
-		key, ok := target.Key(value)
-		if ok {
-			counts[key]++
-		} else {
-			result.Issues = append(result.Issues, Issue{Code: "invalid_key", Message: "Record has no usable key."})
+		if item.Keyed {
+			counts[item.Key]++
 		}
-		rows = append(rows, candidate[T, K]{row.Position, key, ok, value, result.Issues})
+		rows = append(rows, item)
 		return nil
 	})
 	if err != nil {
@@ -109,16 +130,10 @@ func Preview[T any, K comparable](ctx context.Context, mapper *Mapper[T], src re
 	plan.summary.Read = len(rows)
 	valid := rows[:0]
 	for _, row := range rows {
-		if row.keyed && counts[row.key] > 1 {
-			row.issues = append(row.issues, Issue{Code: "duplicate_key", Message: "Key occurs more than once in this source."})
+		if !plan.reject(row, row.Keyed && counts[row.Key] > 1) {
+			valid = append(valid, row)
 		}
-		if len(row.issues) > 0 {
-			plan.rejected = append(plan.rejected, Rejection{row.position, row.issues})
-			continue
-		}
-		valid = append(valid, row)
 	}
-	plan.summary.Rejected = len(plan.rejected)
 	for batch := range slices.Chunk(valid, target.BatchSize) {
 		if err := plan.compare(ctx, batch); err != nil {
 			return nil, err
@@ -146,16 +161,16 @@ func (p *Plan[T, K]) compare(ctx context.Context, batch []candidate[T, K]) error
 	}
 	keys := make([]K, len(batch))
 	for i, r := range batch {
-		keys[i] = r.key
+		keys[i] = r.Key
 	}
 	current, err := p.target.Load(ctx, keys)
 	if err != nil {
 		return fmt.Errorf("importer: load target: %w", err)
 	}
 	for _, row := range batch {
-		before, exists := current[row.key]
+		before, exists := current[row.Key]
 		before = p.fields.Project(before)
-		names := p.fields.Changes(before, row.value, exists)
+		names := p.fields.Changes(before, row.Value, exists)
 		switch {
 		case !exists:
 			p.summary.New++
@@ -166,8 +181,8 @@ func (p *Plan[T, K]) compare(ctx context.Context, batch []candidate[T, K]) error
 			continue
 		}
 		p.changes = append(p.changes, Change[T, K]{
-			Position: row.position, Key: row.key, New: !exists,
-			Before: before, After: row.value, Fields: names,
+			Position: row.Position, Key: row.Key, New: !exists,
+			Before: before, After: row.Value, Fields: names,
 		})
 	}
 	return nil

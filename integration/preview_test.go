@@ -14,7 +14,7 @@ import (
 	"github.com/icansemiz/laravel-go-importer/reader/readertest"
 )
 
-func catalogMapper(t *testing.T) *importer.Mapper[productInput] {
+func catalogMapper(t testing.TB) *importer.Mapper[productInput] {
 	t.Helper()
 	mapper, err := productProfile().Bind(map[string]string{"code": "sku", "price": "price_minor", "quantity": "stock"})
 	if err != nil {

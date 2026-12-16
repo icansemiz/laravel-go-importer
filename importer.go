@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	laravel "go.laravel.com"
 
+	"github.com/icansemiz/laravel-go-importer/migrations"
 	"github.com/icansemiz/laravel-go-importer/reader"
 )
 
@@ -17,26 +19,36 @@ import (
 type Config struct {
 	// MaxRecords limits the records delivered per read. Zero disables the limit.
 	MaxRecords int
+	// Retention is the lifetime of a saved preview, starting when it becomes ready.
+	Retention time.Duration
 }
 
 type provider struct {
 	configure []func(*Config)
 }
 
-// New installs the importer. Callbacks run after Laravel reads IMPORTER_MAX_RECORDS.
+// New installs the importer. Callbacks run after Laravel reads the package settings.
 func New(configure ...func(*Config)) laravel.Package {
 	return provider{configure: configure}
 }
 
 func (p provider) Register(app *laravel.Registrar) error {
-	cfg := Config{MaxRecords: app.Env().Int("IMPORTER_MAX_RECORDS", 0)}
+	cfg := Config{
+		MaxRecords: app.Env().Int("IMPORTER_MAX_RECORDS", 0),
+		Retention:  app.Env().Value("IMPORTER_RETENTION", 24*time.Hour, time.ParseDuration),
+	}
 	for _, configure := range p.configure {
 		configure(&cfg)
 	}
 	if cfg.MaxRecords < 0 {
 		return errors.New("importer: IMPORTER_MAX_RECORDS cannot be negative")
 	}
-	app.Services(&Importer{maxRecords: int64(cfg.MaxRecords)})
+	if cfg.Retention <= 0 {
+		return errors.New("importer: IMPORTER_RETENTION must be positive")
+	}
+	app.Migrations(migrations.All...)
+	app.Commands(pruneCommand{})
+	app.Services(&Importer{maxRecords: int64(cfg.MaxRecords), retention: cfg.Retention})
 	return nil
 }
 
@@ -48,6 +60,7 @@ func From(ctx context.Context) *Importer {
 // Importer holds application settings. Each Read uses its own reader and counter.
 type Importer struct {
 	maxRecords int64
+	retention  time.Duration
 }
 
 // ErrRecordLimit means the source contains more records than the application allows.

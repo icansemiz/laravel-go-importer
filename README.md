@@ -4,10 +4,10 @@ A community package for [Laravel for Go](https://github.com/laravel/go).
 Read records from a custom source in a request, console command or job using
 one application-scoped importer.
 
-**Development status** — Read, map and validate records, preview differences
-in memory, then approve changes through application-supplied callbacks.
-Built-in file readers and persistent staging are planned. This package has
-no published release.
+**Development status** — Read, map and validate records. Preview changes in
+memory or save a preview in the Laravel database for approval in a later
+request or process. SQLite is the tested database. Built-in file readers and
+the first published release are still ahead.
 
 ## Try it locally
 
@@ -188,8 +188,8 @@ stream.
 
 ## Preview changes before approval
 
-Use `importer.Preview` with a bound mapper and a scoped `Target`. The current
-implementation keeps the plan in memory for small inputs. Set a record limit
+Use `importer.Preview` with a bound mapper and a scoped `Target`. This
+keeps the plan in memory for small inputs. Set a record limit
 appropriate for your process. A batch size limits target reads and writes,
 while the preview retains data proportional to the input.
 
@@ -258,8 +258,109 @@ after the application explicitly approves the valid rows.
    batches survive a later failure. Once a write attempt starts the plan is
    single-use, even across concurrent calls. Build a fresh preview to recover.
 
-Plans are local to the current process. Persistent staging, expiration and
-cross-process approval are planned separately.
+## Save a preview in the database
+
+Use `importer.Stage` when approval may happen in a later request or when the
+source is too large for an in-memory plan. Register `importer.New()` as above
+and run `laravel migrate` in the application. The two [package migrations](migrations)
+create `importer_runs` for identity, state and counts, and `importer_rows` for
+temporary input and report entries. Use a persistent database shared by the
+processes that review and approve runs. Enable foreign key enforcement for
+cascading cleanup.
+
+In the first request, authorize the user and create the scoped target as in
+the [catalog test](integration/run_test.go). Use a fresh reader for this call.
+
+```go
+identity := importer.Identity{
+    Scope: "store-1/acme", Target: "catalog", Profile: "products", Version: "v1",
+}
+run, err := importer.Stage(ctx, identity, mapper, src, target)
+if err != nil {
+    return "", err
+}
+return run.ID(), nil
+```
+
+On each subsequent request, authorize access again. Rebuild the identity,
+mapper and target from trusted application data. The ID alone grants no
+access. Bind both callbacks to the same store and supplier used in the scope.
+In the example, `present` is the application's review function.
+
+```go
+run, err := importer.OpenRun(ctx, id, identity, mapper, target)
+if err != nil {
+    return err
+}
+info, err := run.Info(ctx)
+if err != nil {
+    return err
+}
+changes, err := run.Changes(ctx, 0, 25)
+if err != nil {
+    return err
+}
+rejected, err := run.Errors(ctx, 0, 25)
+if err != nil {
+    return err
+}
+return present(info, changes, rejected)
+```
+
+- The run becomes `ready` after the source closes successfully and comparison
+  finishes. Approval uses the saved values without reopening the source.
+  `info.SourceHash` is SHA-256 over an ordered stream of JSON field maps,
+  each followed by a newline. File bytes and source locations are excluded.
+- Changes to scope, target, profile, version, Go types, field bindings or
+  defaults prevent reopening. Bump `Version` when changing validation,
+  transformations, normalization, key logic or the meaning of a destination.
+  The package cannot identify changes to function bodies. Use deterministic
+  JSON representations for input values and keys. Export composite key fields.
+- The database index finds duplicate keys across batches. Staging and target
+  calls use up to 500 records per batch. Size individual records in the reader.
+  Use the last returned `Position.Number` as the next cursor for `Changes`,
+  `Errors` and `Committed`. Each page holds at most 500 entries.
+
+### Approve a saved run
+
+After explicit approval, reopen the run and call `run.Apply(ctx)` or, to
+accept skipping all rejected rows, `run.ApplyValid(ctx)`. A conditional
+database update lets one caller move the run from `ready` to `applying`.
+A competing approval receives `importer.ErrPlanUsed`.
+
+Each batch runs in a Laravel `db.Transaction`. Use the supplied context and
+the same database connection for both `Load` and conditional `Write`. Avoid
+wrapping the entire import in an outer transaction. The target writes and
+progress cursor commit together. Keep external effects such as indexing
+outside the transaction. Read `run.Committed(ctx, after, limit)` for the
+changes that have committed so far.
+
+On success the run is `applied`. A conflict or failed write rolls back that
+batch, stops the run and marks it `failed`. Earlier batches remain committed.
+`info.Applied.Written` counts them. The next `info.FailedBatch` changes after
+`info.LastRecord` belong to the failed group. Subtract that group from
+`info.Applied.Remaining` to count changes that were never attempted.
+Review the cause and create a fresh preview to recover.
+
+### Retention and cleanup
+
+Set `IMPORTER_RETENTION=24h` (the default) or override `Config.Retention` with
+a positive Go duration. The lifetime starts when the preview becomes ready.
+Expired or inaccessible runs return `importer.ErrRunUnavailable`.
+
+Schedule `laravel importer:prune` or call `importer.Prune(ctx)` from a trusted
+maintenance task. It removes expired ready, applied and failed runs across
+all scopes. Reports contain projected before and after values in plain JSON.
+Restrict database access, account for storage proportional to the input and
+set retention to match your data policy.
+
+The cleanup command skips `reading` and `applying` runs. After a process
+crash, flag runs with no activity for a full retention interval for manual
+review (`updated_ns` is Unix time in nanoseconds). Confirm that the worker
+has stopped and inspect `written` and `last_record`. An administrator can
+then remove abandoned staging data by deleting that run with a condition on
+its ID, observed state and unchanged `updated_ns`. A fresh preview will
+compare against any previously committed writes.
 
 ## Local checks
 
@@ -267,10 +368,25 @@ cross-process approval are planned separately.
 go mod tidy -diff
 test -z "$(gofmt -l .)"
 go vet ./...
-go test -race -count=1 -cover ./...
+coverage=$(mktemp)
+go test -race -count=1 -coverpkg=./... -coverprofile="$coverage" ./...
+go tool cover -func="$coverage" | tail -1
 ```
 
-The tests use an isolated in-memory SQLite database. No external service is
-required.
+Tests use isolated in-memory and file-backed SQLite databases, including
+[approval in a second process](integration/persistence_test.go). No external
+service is required.
+
+To measure staging and report pagination for 10,000, 100,000 and 1,000,000
+generated records, run the [SQLite benchmark](integration/stream_test.go).
+
+```sh
+go test ./integration -run '^$' -bench '^BenchmarkStageAndPage$' -benchtime=1x
+```
+
+It creates a temporary database per run, looks up keys against an empty
+in-memory target and checks every change. It excludes file parsing, real
+target queries and approval writes. Allow space for both input and report
+data, especially when the temporary directory uses a RAM-backed filesystem.
 
 Developed with assistance from OpenAI Codex.
