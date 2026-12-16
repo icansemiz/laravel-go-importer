@@ -1,207 +1,207 @@
 package integration_test
 
 import (
-	"context"
 	"errors"
-	"io"
-	"math"
-	"slices"
-	"strconv"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
-
-	"go.laravel.com/db"
 
 	"github.com/icansemiz/laravel-go-importer"
 	"github.com/icansemiz/laravel-go-importer/reader"
 	"github.com/icansemiz/laravel-go-importer/reader/readertest"
+	"github.com/icansemiz/laravel-go-importer/transform"
+	"go.laravel.com/db"
 )
 
-func identity() importer.Identity {
-	return importer.Identity{Scope: "magaza-1/acme", Profile: "products", Version: "v1", Target: "catalog"}
-}
+const scope = "store-1/acme"
 
-func TestDurableCatalog(t *testing.T) {
-	for _, size := range []int{1, 2, 500} {
-		t.Run(strconv.Itoa(size), func(t *testing.T) {
-			client, rows := catalog(t)
-			ctx := client.Context()
-			other := db.Values{"store_id": "magaza-2", "supplier_id": "acme", "sku": "A-01", "price_minor": 99, "stock": 3}
-			if err := db.Table("products").Insert(ctx, other); err != nil {
-				t.Fatal(err)
-			}
-			mapper, target := catalogMapper(t), catalogTarget("magaza-1", "acme", size)
-			src := readertest.New(rows...)
-			run, err := importer.Stage(ctx, identity(), mapper, src, target)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if src.CloseCalls != 1 {
-				t.Fatal("reader not closed exactly once")
-			}
-			client.AssertDatabaseCount("importer_rows", 5)
-			client.AssertDatabaseCount("products", 4)
-			for _, p := range initialProducts() {
-				client.AssertDatabaseHas("products", p)
-			}
-
-			saved, err := importer.OpenRun(ctx, run.ID(), identity(), mapper, target)
-			if err != nil {
-				t.Fatal(err)
-			}
-			info, err := saved.Info(ctx)
-			want := importer.Summary{Read: 6, New: 1, Changed: 1, Unchanged: 1, Rejected: 3}
-			if err != nil || info.State != "ready" || info.Summary != want || len(info.SourceHash) != 64 || info.Applied.Remaining != 2 {
-				t.Fatalf("info=%+v err=%v", info, err)
-			}
-			first, err := saved.Changes(ctx, 0, 1)
-			if err != nil || len(first) != 1 || first[0].Key != "A-01" || !slices.Equal(first[0].Fields, []string{"price_minor"}) || first[0].Before.PriceMinor != 12950 {
-				t.Fatalf("first=%+v err=%v", first, err)
-			}
-			second, err := saved.Changes(ctx, first[0].Position.Number, math.MaxInt)
-			if err != nil || len(second) != 1 || second[0].Key != "0007" || !second[0].New {
-				t.Fatalf("second=%+v err=%v", second, err)
-			}
-			rejected, err := saved.Errors(ctx, 0, 3)
-			if err != nil || len(rejected) != 3 || rejected[0].Issues[0].Code != "invalid_stock" || rejected[1].Issues[0].Code != "duplicate_key" || rejected[2].Issues[0].Code != "duplicate_key" {
-				t.Fatalf("rejected=%+v err=%v", rejected, err)
-			}
-			if _, err := saved.Apply(ctx); !errors.Is(err, importer.ErrRejectedRows) {
-				t.Fatalf("strict approval: %v", err)
-			}
-			if done, err := saved.Committed(ctx, 0, 10); err != nil || len(done) != 0 {
-				t.Fatal(done, err)
-			}
-			rows[0].Fields["price"] = reader.Value{Raw: "0,00"}
-			applied, err := saved.ApplyValid(ctx)
-			if err != nil || applied != (importer.Applied{Written: 2}) {
-				t.Fatalf("applied=%+v err=%v", applied, err)
-			}
-			client.AssertDatabaseCount("products", 5)
-			client.AssertDatabaseHas("products", other)
-			client.AssertDatabaseHas("products", db.Values{"sku": "A-01", "stock": 8, "price_minor": 13950})
-			client.AssertDatabaseHas("products", db.Values{"sku": "0007", "stock": 3, "price_minor": 2490})
-			client.AssertDatabaseHas("products", initialProducts()[2])
-			if _, err := run.ApplyValid(ctx); !errors.Is(err, importer.ErrPlanUsed) {
-				t.Fatal(err)
-			}
-			done, err := run.Committed(ctx, 1, 1)
-			if err != nil || len(done) != 1 || done[0].Key != "0007" {
-				t.Fatal(done, err)
-			}
-			rows[0] = product("A-01", "139,50", "8")
-			again, err := importer.Stage(ctx, identity(), mapper, readertest.New(rows...), target)
-			if err != nil {
-				t.Fatal(err)
-			}
-			same, err := again.Info(ctx)
-			if err != nil || same.SourceHash != info.SourceHash || same.Summary != (importer.Summary{Read: 6, Unchanged: 3, Rejected: 3}) {
-				t.Fatal(same, err)
-			}
-			if result, err := again.ApplyValid(ctx); err != nil || result.Written != 0 {
-				t.Fatal(result, err)
-			}
-		})
-	}
-}
-
-func TestSavedPreviewChecksScopeRevisionAndExpiry(t *testing.T) {
-	client, rows := catalog(t)
-	client.Freeze()
-	ctx := client.Context()
-	target := catalogTarget("magaza-1", "acme", 1)
-	mapper := catalogMapper(t)
-	run, err := importer.Stage(ctx, identity(), mapper, readertest.New(rows...), target)
+func catalogMapper(t testing.TB) *importer.Mapper[productInput] {
+	t.Helper()
+	m, err := productProfile().Bind(map[string]string{"code": "sku", "price": "price_minor", "quantity": "stock"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{"scope", "version", "profile", "target", "mapping"} {
-		id := identity()
-		m := mapper
-		switch field {
-		case "scope":
-			id.Scope = "magaza-2/acme"
-		case "version":
-			id.Version = "v2"
-		case "profile":
-			id.Profile = "users"
-		case "target":
-			id.Target = "archive"
-		case "mapping":
-			m, err = productProfile().Bind(map[string]string{"new_code": "sku", "price": "price_minor", "quantity": "stock"})
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		if _, err := importer.OpenRun(ctx, run.ID(), id, m, target); !errors.Is(err, importer.ErrRunUnavailable) {
-			t.Errorf("accepted changed %s: %v", field, err)
-		}
-	}
-	client.Command("importer:prune").AssertSuccessful().AssertOutputContains("Removed 0")
-	client.Travel(24 * time.Hour)
-	if _, err := run.ApplyValid(ctx); !errors.Is(err, importer.ErrRunUnavailable) {
-		t.Fatal(err)
-	}
-	if _, err := run.Errors(ctx, 0, 50); !errors.Is(err, importer.ErrRunUnavailable) {
-		t.Fatal(err)
-	}
-	client.Command("importer:prune").AssertSuccessful().AssertOutputContains("Removed 1")
-	client.AssertDatabaseCount("importer_rows", 0)
-	client.AssertDatabaseCount("importer_runs", 0)
+	return m
 }
 
-func TestDurableFailureRollsBackTargetAndCursorTogether(t *testing.T) {
-	client, rows := catalog(t)
-	ctx := client.Context()
-	target := catalogTarget("magaza-1", "acme", 1)
-	write := target.Write
-	stop := errors.New("failure after target write")
-	target.Write = func(tx context.Context, changes []importer.Change[productInput, string]) error {
-		if err := write(tx, changes); err != nil {
-			return err
-		}
-		if changes[0].Key == "0007" {
-			return stop
-		}
-		return nil
+func TestRawRowsCanBePreparedAgain(t *testing.T) {
+	c, rows := catalog(t)
+	ctx := c.Context()
+	original := &rows[1]
+	original.Position = reader.Position{Number: 2, Line: 17, Path: "sheet-1"}
+	original.Fields["exact"] = reader.Value{Kind: reader.Number, Raw: "1234567.8900"}
+	original.Fields["alternate"] = reader.Value{Raw: "  0009 "}
+	original.Fields["null"] = reader.Value{Kind: reader.Null}
+	original.Fields["empty"] = reader.Value{}
+	original.Fields["boolean"] = reader.Value{Kind: reader.Boolean, Raw: "false"}
+	src := readertest.New(rows...)
+	run, err := importer.Stage(ctx, scope, src)
+	if err != nil || src.CloseCalls != 1 {
+		t.Fatal(err, src.CloseCalls)
 	}
-	run, err := importer.Stage(ctx, identity(), catalogMapper(t), readertest.New(rows[:2]...), target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := run.Apply(ctx)
-	if !errors.Is(err, stop) || result != (importer.Applied{Written: 1, Remaining: 1}) {
-		t.Fatal(result, err)
+	raw, err := run.Rows(ctx, 1, 1)
+	if err != nil || len(raw) != 1 || !reflect.DeepEqual(raw[0], *original) {
+		t.Fatal(raw, err)
 	}
 	info, err := run.Info(ctx)
-	if err != nil || info.State != "failed" || info.Applied != result || info.LastRecord != 1 || info.FailedBatch != 1 {
+	if err != nil || info.Read != 6 || len(info.SourceHash) != 64 {
 		t.Fatal(info, err)
 	}
-	done, err := run.Committed(ctx, 0, 100)
-	if err != nil || len(done) != 1 || done[0].Key != "A-01" {
-		t.Fatal(done, err)
-	}
-	client.AssertDatabaseCount("products", 3)
-	client.AssertDatabaseHas("products", db.Values{"sku": "A-01", "price_minor": 13950})
-	if _, err := run.Apply(ctx); !errors.Is(err, importer.ErrPlanUsed) {
+	c.AssertDatabaseCount("importer_rows", 6)
+	first, err := importer.Prepare(ctx, run, catalogMapper(t))
+	if err != nil {
 		t.Fatal(err)
+	}
+	if got, e := first.Summary(ctx); e != nil || got != (importer.Summary{Read: 6, Valid: 5, Invalid: 1}) {
+		t.Fatal(got, e)
+	}
+	if d, e := first.Duplicates(ctx, 0, 20); e != nil || len(d) != 0 {
+		t.Fatal(d, e)
+	}
+	keyed, err := db.SelectOne[int](ctx, "select count(*) from importer_rows where key_hash<>''")
+	if err != nil || keyed != 0 {
+		t.Fatal(keyed, err)
+	}
+	profile := productProfile()
+	profile["sku"] = profile["sku"].Default(reader.Value{Raw: "0009"})
+	m, err := profile.Bind(map[string]string{"alternate": "sku", "price": "price_minor", "quantity": "stock"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := importer.Prepare(ctx, run, m, importer.Unique("sku"))
+	if err != nil || second.ID() == first.ID() {
+		t.Fatal(err)
+	}
+	if got, e := second.Summary(ctx); e != nil || got != (importer.Summary{Read: 6, Valid: 5, Invalid: 1, Duplicates: 6}) {
+		t.Fatal(got, e)
+	}
+	dup, err := second.Duplicates(ctx, 1, 1)
+	if err != nil || len(dup) != 1 || dup[0].Value.SKU != "0009" || dup[0].Position.Number != 2 || !dup[0].Duplicate {
+		t.Fatal(dup, err)
+	}
+	rejected, err := second.Errors(ctx, 0, 5)
+	if err != nil || len(rejected) != 1 || !rejected[0].Duplicate || rejected[0].Position.Number != 4 || rejected[0].Value != (productInput{}) {
+		t.Fatal(rejected, err)
+	}
+	old, err := first.Rows(ctx, 1, 1)
+	if err != nil || len(old) != 1 || old[0].Duplicate || old[0].Value.SKU != "0007" {
+		t.Fatal(old, err)
+	}
+	raw, err = run.Rows(ctx, 1, 1)
+	if err != nil || len(raw) != 1 || !reflect.DeepEqual(raw[0], *original) {
+		t.Fatal(raw, err)
+	}
+	if now, e := run.Info(ctx); e != nil || now != info {
+		t.Fatal(now, e)
+	}
+	c.AssertDatabaseCount("importer_rows", 18)
+	for _, p := range initialProducts() {
+		c.AssertDatabaseHas("products", p)
 	}
 }
 
-func TestAbortedStageNeverPublishes(t *testing.T) {
-	client, rows := catalog(t)
-	ctx := client.Context()
-	src := readertest.New(rows...)
-	src.CloseErr = io.ErrUnexpectedEOF
-	target := catalogTarget("magaza-1", "acme", 1)
-	target.Load = func(context.Context, []string) (map[string]productInput, error) {
-		t.Fatal("read target before clean EOF and close")
-		return nil, nil
+func TestUniqueUsesConvertedCompositeKeys(t *testing.T) {
+	c, _ := catalog(t)
+	ctx := c.Context()
+	src := readertest.New(product(" 0007 ", "12,3", "8"), product("0007", "12,30", "3"),
+		product("0007", "12,31", "2"), product("0007", "bad", "2"), product("0007", "bad", "2"), product("7", "12,30", "3"))
+	run, err := importer.Stage(ctx, scope, src)
+	if err != nil {
+		t.Fatal(err)
 	}
-	run, err := importer.Stage(ctx, identity(), catalogMapper(t), src, target)
-	if run != nil || !errors.Is(err, io.ErrUnexpectedEOF) || src.CloseCalls != 1 {
-		t.Fatal(run, err)
+	report, err := importer.Prepare(ctx, run, catalogMapper(t), importer.Unique("sku", "price_minor"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	client.AssertDatabaseCount("importer_runs", 0)
-	client.AssertDatabaseCount("importer_rows", 0)
+	got, err := report.Summary(ctx)
+	if err != nil || got != (importer.Summary{Read: 6, Valid: 4, Invalid: 2, Duplicates: 2}) {
+		t.Fatal(got, err)
+	}
+	d, err := report.Duplicates(ctx, 0, 10)
+	if err != nil || len(d) != 2 || d[0].Position.Number != 1 || d[1].Position.Number != 2 || d[0].Value.PriceMinor != 1230 {
+		t.Fatal(d, err)
+	}
+}
+
+func TestRepeatedTupleHasUnambiguousBoundaries(t *testing.T) {
+	type entry struct {
+		A       string
+		B       string
+		Private string
+	}
+	profile := importer.Profile[entry]{
+		"A": importer.Assign(transform.String(strings.ToLower), func(p *entry, v string) { p.A = v; p.Private = "not mapped" }),
+		"B": importer.Assign(transform.String(), func(p *entry, v string) { p.B = v }),
+	}
+	m, err := profile.Bind(map[string]string{"code": "A", "quantity": "B"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _ := catalog(t)
+	ctx := c.Context()
+	run, err := importer.Stage(ctx, scope, readertest.New(product("x|y", "", "z"), product("x", "", "y|z"), product("X", "", "y|z")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := importer.Prepare(ctx, run, m, importer.Unique("A", "B"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := report.Rows(ctx, 0, 5)
+	if err != nil || len(rows) != 3 || rows[0].Duplicate || !rows[1].Duplicate || !rows[2].Duplicate || rows[0].Value.Private != "" {
+		t.Fatal(rows, err)
+	}
+}
+
+func TestRunAccessAndExpiry(t *testing.T) {
+	c, rows := catalog(t)
+	other, _ := catalog(t)
+	c.Freeze()
+	ctx := c.Context()
+	run, err := importer.Stage(ctx, scope, readertest.New(rows...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Travel(23 * time.Hour)
+	report, err := importer.Prepare(ctx, run, catalogMapper(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := importer.Stage(ctx, scope, readertest.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := importer.OpenRun(ctx, run.ID(), "different"); !errors.Is(err, importer.ErrRunUnavailable) {
+		t.Fatal(err)
+	}
+	if _, err := importer.OpenRun(ctx, report.ID(), scope); !errors.Is(err, importer.ErrRunUnavailable) {
+		t.Fatal(err)
+	}
+	if _, err := importer.OpenReport[productInput](ctx, second, report.ID()); !errors.Is(err, importer.ErrRunUnavailable) {
+		t.Fatal(err)
+	}
+	if _, err := importer.OpenReport[struct{}](ctx, run, report.ID()); !errors.Is(err, importer.ErrRunUnavailable) {
+		t.Fatal(err)
+	}
+	if _, err := run.Rows(other.Context(), 0, 1); !errors.Is(err, importer.ErrRunUnavailable) {
+		t.Fatal(err)
+	}
+	if _, err := report.Rows(other.Context(), 0, 1); !errors.Is(err, importer.ErrRunUnavailable) {
+		t.Fatal(err)
+	}
+	c.Command("importer:prune").AssertSuccessful().AssertOutputContains("Removed 0")
+	c.Travel(time.Hour)
+	if _, err := run.Info(ctx); !errors.Is(err, importer.ErrRunUnavailable) {
+		t.Fatal(err)
+	}
+	if _, err := report.Errors(ctx, 0, 1); !errors.Is(err, importer.ErrRunUnavailable) {
+		t.Fatal(err)
+	}
+	c.Command("importer:prune").AssertSuccessful().AssertOutputContains("Removed 2")
+	c.AssertDatabaseCount("importer_rows", 0)
+	c.AssertDatabaseCount("importer_runs", 1)
+	if page, err := second.Rows(ctx, 0, 10); err != nil || len(page) != 0 {
+		t.Fatal(page, err)
+	}
 }

@@ -16,7 +16,6 @@ import (
 	"github.com/icansemiz/laravel-go-importer/transform"
 )
 
-type priceKey struct{ SKU, Currency string }
 type scheduledPrice struct {
 	SKU      string          `json:"sku"`
 	Currency string          `json:"currency"`
@@ -53,60 +52,86 @@ func TestPriceSnapshot(t *testing.T) {
 			"code": {Raw: "0007"}, "currency": {Raw: currency}, "price": {Raw: "9007199254740993,01"}, "date": {Raw: "2026-12-16T04:05:06.123+03:00"},
 		}})
 	}
-	id := importer.Identity{Scope: "shop", Target: "prices", Profile: "schedule", Version: "v1"}
-	target := importer.Target[scheduledPrice, priceKey]{
-		Key:  func(p scheduledPrice) (priceKey, bool) { return priceKey{p.SKU, p.Currency}, true },
-		Load: func(context.Context, []priceKey) (map[priceKey]scheduledPrice, error) { return nil, nil },
+	for _, currency := range []string{"unknown", "TRY"} {
+		run, err := importer.Stage(ctx, scope, source(currency))
+		if err != nil {
+			t.Fatal(err)
+		}
+		report, err := importer.Prepare(ctx, run, mapper, importer.Unique("sku", "currency"))
+		if currency == "unknown" {
+			if report != nil || !errors.Is(err, errCurrencyService) {
+				t.Fatal(report, err)
+			}
+			if raw, e := run.Rows(ctx, 0, 1); e != nil || len(raw) != 1 {
+				t.Fatal(raw, e)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		page, err := report.Rows(ctx, 0, 10)
+		if err != nil || len(page) != 1 {
+			t.Fatal(page, err)
+		}
+		value := page[0].Value
+		if value.SKU != "0007" || value.Currency != "TRY" || value.Amount.String() != "9007199254740993.01" || !value.Starts.Equal(time.Date(2026, 12, 16, 1, 5, 6, 123000000, time.UTC)) {
+			t.Fatal(value)
+		}
 	}
-	if run, err := importer.Stage(ctx, id, mapper, source("unknown"), target); run != nil || !errors.Is(err, errCurrencyService) {
-		t.Fatal(run, err)
+	client.AssertDatabaseCount("importer_runs", 3)
+}
+
+func TestConvertedKeysCompareEqualInstantsAndDecimals(t *testing.T) {
+	c, _ := catalog(t)
+	ctx := c.Context()
+	type price struct {
+		At     time.Time
+		Amount numeric.Decimal
 	}
-	run, err := importer.Stage(ctx, id, mapper, source("TRY"), target)
+	profile := importer.Profile[price]{
+		"At":     importer.Assign(transform.DateTime, func(p *price, t time.Time) { p.At = t }),
+		"Amount": importer.Assign(transform.Decimal(','), func(p *price, v numeric.Decimal) { p.Amount = v }),
+	}
+	m, err := profile.Bind(map[string]string{"code": "At", "price": "Amount"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	page, err := run.Changes(ctx, 0, 10)
-	if err != nil || len(page) != 1 {
-		t.Fatal(page, err)
+	const instant = "2026-01-02T03:04:05Z"
+	run, err := importer.Stage(ctx, scope, readertest.New(
+		product(instant, "12,3", ""), product("2026-01-02T04:04:05+01:00", "12,300", ""),
+		product(instant, "120", ""), product(instant, "12", "")))
+	if err != nil {
+		t.Fatal(err)
 	}
-	entry := page[0]
-	if entry.Key != (priceKey{"0007", "TRY"}) || entry.After.Amount.String() != "9007199254740993.01" ||
-		!entry.After.Starts.Equal(time.Date(2026, 12, 16, 1, 5, 6, 123000000, time.UTC)) {
-		t.Fatal(entry)
+	report, err := importer.Prepare(ctx, run, m, importer.Unique("Amount", "At"))
+	if err != nil {
+		t.Fatal(err)
 	}
+	repeated, err := report.Duplicates(ctx, 0, 10)
+	if err != nil || len(repeated) != 2 || repeated[0].Value.Amount.String() != "12.3" || repeated[1].Value.Amount.String() != "12.300" {
+		t.Fatal(repeated, err)
+	}
+}
 
-	target.Load = func(ctx context.Context, keys []priceKey) (map[priceKey]scheduledPrice, error) {
-		return map[priceKey]scheduledPrice{keys[0]: {Starts: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}}, nil
+func TestUnencodableResultKeepsOriginal(t *testing.T) {
+	client, rows := catalog(t)
+	ctx := client.Context()
+	type dated struct{ At time.Time }
+	p := importer.Profile[dated]{"At": importer.Assign(transform.String(), func(d *dated, _ string) { d.At = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC) })}
+	m, err := p.Bind(map[string]string{"code": "At"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if run, err := importer.Stage(ctx, id, mapper, source("TRY"), target); err == nil || run != nil {
-		t.Fatal("unrepresentable value published")
+	run, err := importer.Stage(ctx, scope, readertest.New(rows[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, opts := range [][]importer.PrepareOption{nil, {importer.Unique("At")}} {
+		if report, err := importer.Prepare(ctx, run, m, opts...); err == nil || report != nil {
+			t.Fatal(report, err)
+		}
 	}
 	client.AssertDatabaseCount("importer_runs", 1)
-}
-
-type legacyCode string
-
-func (k legacyCode) MarshalText() ([]byte, error) {
-	if k == "" {
-		return nil, errors.New("empty code")
-	}
-	return []byte("truncated"), nil
-}
-
-func TestKeyMustSurviveStorage(t *testing.T) {
-	client, rows := catalog(t)
-	for _, key := range []legacyCode{"", "0007"} {
-		target := importer.Target[productInput, legacyCode]{
-			Key: func(productInput) (legacyCode, bool) { return key, true },
-			Load: func(context.Context, []legacyCode) (map[legacyCode]productInput, error) {
-				t.Fatal("loaded invalid key")
-				return nil, nil
-			},
-		}
-		run, err := importer.Stage(client.Context(), identity(), catalogMapper(t), readertest.New(rows[0]), target)
-		if run != nil || err == nil {
-			t.Fatal(run, err)
-		}
-	}
-	client.AssertDatabaseCount("importer_runs", 0)
+	client.AssertDatabaseCount("importer_rows", 1)
 }

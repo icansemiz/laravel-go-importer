@@ -19,7 +19,7 @@ import (
 type Config struct {
 	// MaxRecords limits the records delivered per read. Zero disables the limit.
 	MaxRecords int
-	// Retention is the lifetime of a saved preview, starting when it becomes ready.
+	// Retention is the lifetime of a staged source, starting when it becomes ready.
 	Retention time.Duration
 }
 

@@ -7,4 +7,5 @@ import "go.laravel.com/db"
 var All = []db.Migration{
 	{Name: "2026_12_16_005700_create_importer_runs", Run: createRuns},
 	{Name: "2026_12_16_005701_create_importer_rows", Run: createRows},
+	{Name: "2026_12_16_130000_stage_raw_records", Run: stageRawRecords},
 }

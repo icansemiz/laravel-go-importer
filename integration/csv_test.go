@@ -7,26 +7,19 @@ import (
 	"io/fs"
 	"maps"
 	"os"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
-	"go.laravel.com/db"
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/storage"
 
 	"github.com/icansemiz/laravel-go-importer"
 	"github.com/icansemiz/laravel-go-importer/reader/csv"
-	"github.com/icansemiz/laravel-go-importer/reader/readertest"
 )
 
-func stageCatalogCSV(ctx context.Context, path string, target importer.Target[productInput, string]) (*importer.Run[productInput, string], error) {
+func stageCatalogCSV(ctx context.Context, path string) (*importer.Run, error) {
 	mapping := map[string]string{"urun_kodu": "sku", "birim_fiyat": "price_minor", "adet": "stock"}
-	mapper, err := productProfile().Bind(mapping)
-	if err != nil {
-		return nil, err
-	}
 	file, err := storage.ReadStream(ctx, path)
 	if err != nil {
 		return nil, err
@@ -43,84 +36,47 @@ func stageCatalogCSV(ctx context.Context, path string, target importer.Target[pr
 	if err != nil {
 		return nil, err
 	}
-	return importer.Stage(ctx, identity(), mapper, src, target)
+	return importer.Stage(ctx, scope, src)
+}
+
+func csvMapper(t testing.TB) *importer.Mapper[productInput] {
+	t.Helper()
+	m, err := productProfile().Bind(map[string]string{"urun_kodu": "sku", "birim_fiyat": "price_minor", "adet": "stock"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
 }
 
 func TestCSVCatalogFromStorage(t *testing.T) {
-	client, rows := catalog(t, laraveltest.FakeDisk())
+	client, _ := catalog(t, laraveltest.FakeDisk())
 	ctx := client.Context()
-	const path = "imports/catalog.csv"
 	data, err := os.ReadFile("testdata/catalog.csv")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := storage.Put(ctx, path, data); err != nil {
+	if err := storage.Put(ctx, "products.csv", data); err != nil {
 		t.Fatal(err)
 	}
-	target := catalogTarget("magaza-1", "acme", 1)
-	for pass, want := range []importer.Summary{
-		{Read: 6, New: 1, Changed: 1, Unchanged: 1, Rejected: 3},
-		{Read: 6, Unchanged: 3, Rejected: 3},
-	} {
-		memory, err := importer.Preview(ctx, catalogMapper(t), readertest.New(rows...), target)
-		if err != nil {
-			t.Fatal(err)
-		}
-		run, err := stageCatalogCSV(ctx, path, target)
-		if err != nil {
-			t.Fatal(err)
-		}
-		info, err := run.Info(ctx)
-		if err != nil || info.Summary != want || memory.Summary() != want {
-			t.Fatalf("pass %d: CSV=%+v memory=%+v err=%v", pass+1, info.Summary, memory.Summary(), err)
-		}
-		checkCSVReport(t, ctx, run, memory)
-		if _, err := run.Apply(ctx); !errors.Is(err, importer.ErrRejectedRows) {
-			t.Fatal(err)
-		}
-		if pass == 0 {
-			client.AssertDatabaseCount("products", 3)
-			for _, p := range initialProducts() {
-				client.AssertDatabaseHas("products", p)
-			}
-		}
-		result, err := run.ApplyValid(ctx)
-		if err != nil || result != (importer.Applied{Written: want.Changed + want.New}) {
-			t.Fatal(result, err)
-		}
-		client.AssertDatabaseCount("products", 4)
-		client.AssertDatabaseHas("products", db.Values{"sku": "A-01", "price_minor": 13950, "stock": 8})
-		client.AssertDatabaseHas("products", db.Values{"sku": "0007", "price_minor": 2490, "stock": 3})
-		client.AssertDatabaseHas("products", initialProducts()[1])
-		client.AssertDatabaseHas("products", initialProducts()[2])
+	run, err := stageCatalogCSV(ctx, "products.csv")
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-func checkCSVReport(t *testing.T, ctx context.Context, run *importer.Run[productInput, string], memory *importer.Plan[productInput, string]) {
-	t.Helper()
-	got, err := run.Changes(ctx, 0, 6)
-	want := memory.Changes(0, 6)
-	if err != nil || len(got) != len(want) {
-		t.Fatal(got, want, err)
+	report, err := importer.Prepare(ctx, run, csvMapper(t), importer.Unique("sku"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	for i, change := range got {
-		want[i].Position.Line = want[i].Position.Number + 1
-		if !reflect.DeepEqual(change, want[i]) {
-			t.Fatalf("CSV=%+v memory=%+v", change, want[i])
-		}
+	summary, err := report.Summary(ctx)
+	if err != nil || summary != (importer.Summary{Read: 6, Valid: 5, Invalid: 1, Duplicates: 2}) {
+		t.Fatal(summary, err)
 	}
-
-	issues, err := run.Errors(ctx, 0, 6)
-	expected := memory.Errors(0, 6)
-	if err != nil || len(issues) != 3 || len(expected) != 3 {
-		t.Fatal(issues, expected, err)
+	rows, err := report.Rows(ctx, 0, 10)
+	if err != nil || len(rows) != 6 || rows[1].Value.SKU != "0007" || rows[1].Value.PriceMinor != 2490 || rows[3].Issues[0].Source != "adet" || !rows[4].Duplicate || !rows[5].Duplicate {
+		t.Fatal(rows, err)
 	}
-	for i := range expected {
-		expected[i].Position.Line = expected[i].Position.Number + 1
-	}
-	expected[0].Issues[0].Source = "adet"
-	if !reflect.DeepEqual(issues, expected) {
-		t.Fatalf("CSV=%+v memory=%+v", issues, expected)
+	client.AssertDatabaseCount("products", 3)
+	for _, p := range initialProducts() {
+		client.AssertDatabaseHas("products", p)
 	}
 }
 
@@ -148,12 +104,7 @@ func TestCSVFailuresLeaveNoStagingData(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			target := catalogTarget("magaza-1", "acme", 1)
-			target.Load = func(context.Context, []string) (map[string]productInput, error) {
-				t.Fatal("looked up products before clean completion")
-				return nil, nil
-			}
-			run, err := stageCatalogCSV(ctx, "products.csv", target)
+			run, err := stageCatalogCSV(ctx, "products.csv")
 			if run != nil || !errors.Is(err, test.want) || strings.Contains(err.Error(), "private") {
 				t.Fatal(run, err)
 			}
@@ -176,19 +127,26 @@ func TestCSVUsesNamedFieldsAndTrustedScope(t *testing.T) {
 	if err := storage.Put(ctx, "products.csv", []byte(data)); err != nil {
 		t.Fatal(err)
 	}
-	run, err := stageCatalogCSV(ctx, "products.csv", catalogTarget("magaza-1", "acme", 2))
+	run, err := stageCatalogCSV(ctx, "products.csv")
 	if err != nil {
 		t.Fatal(err)
 	}
-	issues, err := run.Errors(ctx, 0, 5)
+	raw, err := run.Rows(ctx, 0, 10)
+	if err != nil || len(raw) != 2 || raw[0].Fields["store_id"].Raw != "magaza-2" || raw[0].Fields["notes"].Raw != "line one;\nline two" || raw[1].Fields["adet"].Raw != "-1" {
+		t.Fatal(raw, err)
+	}
+	report, err := importer.Prepare(ctx, run, csvMapper(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	issues, err := report.Errors(ctx, 0, 5)
 	if err != nil || len(issues) != 1 || issues[0].Position.Number != 2 || issues[0].Position.Line != 4 || issues[0].Issues[0].Code != "invalid_stock" {
 		t.Fatal(issues, err)
 	}
-	if result, err := run.ApplyValid(ctx); err != nil || result.Written != 1 {
-		t.Fatal(result, err)
+	client.AssertDatabaseCount("products", 3)
+	for _, p := range initialProducts() {
+		client.AssertDatabaseHas("products", p)
 	}
-	client.AssertDatabaseHas("products", db.Values{"store_id": "magaza-1", "supplier_id": "acme", "sku": "0007", "price_minor": 2490, "stock": 0})
-	client.AssertDatabaseCount("products", 4)
 }
 
 func TestCSVHeaderOnlyLeavesProductsAlone(t *testing.T) {
@@ -197,15 +155,19 @@ func TestCSVHeaderOnlyLeavesProductsAlone(t *testing.T) {
 	if err := storage.Put(ctx, "products.csv", []byte("urun_kodu;birim_fiyat;adet\n")); err != nil {
 		t.Fatal(err)
 	}
-	run, err := stageCatalogCSV(ctx, "products.csv", catalogTarget("magaza-1", "acme", 1))
+	run, err := stageCatalogCSV(ctx, "products.csv")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info, err := run.Info(ctx); err != nil || info.Summary != (importer.Summary{}) {
+	if info, err := run.Info(ctx); err != nil || info.Read != 0 {
 		t.Fatal(info, err)
 	}
-	if result, err := run.Apply(ctx); err != nil || result != (importer.Applied{}) {
-		t.Fatal(result, err)
+	report, err := importer.Prepare(ctx, run, csvMapper(t), importer.Unique("sku"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := report.Summary(ctx); err != nil || got != (importer.Summary{}) {
+		t.Fatal(got, err)
 	}
 	client.AssertDatabaseCount("products", 3)
 	for _, p := range initialProducts() {

@@ -4,10 +4,22 @@ A community package for [Laravel for Go](https://github.com/laravel/go).
 Stream a [CSV catalog](integration/testdata/catalog.csv) or records from a
 custom reader in a request, console command or job.
 
-**Development status** — Read, map and validate records. Preview changes in
-memory or save a preview in the Laravel database for approval in a later
-request or process. CSV is the first built-in file reader. SQLite is the tested
-database. The first release is still in development.
+Stage all source fields in one shared table. Prepare independent typed reports
+from that source as often as needed. Each report can apply a different mapping,
+transformations, defaults, Laravel validation rules and an optional duplicate
+key. The application owns comparisons with business data and all destination writes.
+
+**Development status** — CSV is the first built-in file reader. SQLite is the
+tested database. The first release is still in development.
+
+| Task | API |
+| --- | --- |
+| Store a source without a profile | `importer.Stage(ctx, scope, src)` |
+| Page through original records | `run.Rows(ctx, after, limit)` |
+| Prepare typed results | `importer.Prepare(ctx, run, mapper)` |
+| Flag repeats after conversion | Add `importer.Unique("vendor", "sku")` to `Prepare` |
+| Read a saved report | `report.Rows`, `report.Errors`, `report.Duplicates`, `report.Summary` |
+| Stream without storing records | `importer.From(ctx).Read` or `mapper.Read` |
 
 ## Try it locally
 
@@ -77,7 +89,7 @@ without delivering it to the callback. Use `errors.Is` to check the error.
 ## Add a reader
 
 Implement [reader.Reader](reader/reader.go) in your own package and pass it
-directly to `Read`, `Preview` or `Stage`. No global registration is required.
+directly to `Read` or `Stage`. No global registration is required.
 The [standalone reader guide](examples/legacyreader/README.md) shows how a
 separate Go module handles a supplier feed and uses the same product profile
 as an in-memory reader.
@@ -100,7 +112,7 @@ data, including simulated read and close failures.
 ## Map and validate a typed input
 
 Define one profile per input type. Only its setters can assign fields. Bind each
-source's column names to that profile before opening the reader. Keep trusted
+source's column names to that profile before preparation. Keep trusted
 scope such as the store and supplier in the application.
 
 ```go
@@ -160,7 +172,7 @@ memory. File parsing belongs to individual readers.
 
 - Map every profile field exactly once. Use the input struct's JSON field names
   as profile keys. Unknown targets, duplicate targets and missing bindings
-  fail at bind time. Extra columns in a record are ignored.
+  fail at bind time. Extra columns remain in the staged source. Mapping ignores them.
 - For a missing column, `.Default(reader.Value{Raw: "0"})` on an assignment
   supplies a value before conversion. An explicit null produces `null_field`.
   Empty strings, zero and false reach the converter unchanged.
@@ -189,25 +201,15 @@ Pair it with a setter accepting the same type `V` in `importer.Assign`. Keep
 I/O in the application or in Laravel rules so operational errors can stop the
 stream.
 
-## Stream a CSV file from Laravel Storage
+## Stage a CSV file from Laravel Storage
 
-Open a stream with `storage.ReadStream` and pass it to the [CSV reader](reader/csv).
-This example uses the product profile above, a trusted identity and the
-application's scoped target. Register the package and run `laravel migrate`
-before staging. Import `context`, `maps`, `slices`, `go.laravel.com/storage`
-and `github.com/icansemiz/laravel-go-importer/reader/csv`.
+Register the package and run `laravel migrate` before staging. Import
+`context`, `go.laravel.com/storage` and
+`github.com/icansemiz/laravel-go-importer/reader/csv`. Obtain the scope
+from the authorized application context. Keep it independent of file contents.
 
 ```go
-func stageCSV(ctx context.Context, path string, id importer.Identity,
-    target importer.Target[ProductInput, string],
-) (*importer.Run[ProductInput, string], error) {
-    mapping := map[string]string{
-        "urun_kodu": "sku", "birim_fiyat": "price_minor", "adet": "stock",
-    }
-    mapper, err := productProfile().Bind(mapping)
-    if err != nil {
-        return nil, err
-    }
+func stageCSV(ctx context.Context, path, scope string) (*importer.Run, error) {
     file, err := storage.ReadStream(ctx, path)
     if err != nil {
         return nil, err
@@ -215,23 +217,28 @@ func stageCSV(ctx context.Context, path string, id importer.Identity,
     defer file.Close()
 
     src, err := csv.New(ctx, file, csv.Options{
-        Delimiter:       ';',
-        RequiredHeaders: slices.Sorted(maps.Keys(mapping)),
-        MaxBytes:        64 << 20,
-        MaxRecordBytes:  64 << 10,
-        MaxColumns:      32,
+        Delimiter: ';',
+        MaxBytes: 64 << 20,
+        MaxRecordBytes: 64 << 10,
+        MaxColumns: 64,
     })
     if err != nil {
         return nil, err
     }
-    return importer.Stage(ctx, id, mapper, src, target)
+    return importer.Stage(ctx, scope, src)
 }
 ```
 
-The [working example](integration/csv_test.go) reads a [six-row catalog](integration/testdata/catalog.csv).
-Its first data row begins on line 2. Staging produces one new product, one
-update, one unchanged product and three rejected records. Approving the
-valid rows writes two products. Importing the same file again writes zero.
+`Stage` saves each reader record, including unmapped fields, explicit nulls,
+empty strings, type markers and positions. It preserves the reader's view of
+the source. CSV quoting and original line endings are handled by the parser.
+`run.Info(ctx)` exposes the record count, a SHA-256 digest of the ordered
+records including positions, and timestamps. The digest covers parsed data.
+Keep the original file if byte-for-byte reproduction is required.
+
+A source becomes visible through the API only after successful reading,
+reader closure and publication. A failed stage removes the unpublished run.
+Use `run.Rows(ctx, 0, 100)` to inspect the first 100 original records.
 
 ### CSV format and limits
 
@@ -246,8 +253,8 @@ valid rows writes two products. Importing the same file again writes zero.
   lines outside quotes. The reader preserves field whitespace, leading zeros
   and empty strings. All cells are text. The profile handles conversions.
 - A header-only file produces zero rows. An empty file, malformed quotes,
-  invalid UTF-8, inconsistent field counts or exceeded limits abort the
-  preview. Use `errors.Is` with the reader's exported errors or the standard
+  invalid UTF-8, inconsistent field counts or exceeded limits abort
+  staging. Use `errors.Is` with the reader's exported errors or the standard
   CSV parser errors. `Position.Number` counts data records from one and
   `Position.Line` identifies each record's first physical line.
 - The importer closes the CSV reader. The caller closes the underlying
@@ -265,181 +272,115 @@ The byte limits apply while parsing. The reader may consume one extra byte
 to distinguish an exact limit from an oversized input. Set limits that suit
 the application's input sizes and batch size.
 
-## Preview changes before approval
+## Prepare an independent report
 
-Use `importer.Preview` with a bound mapper and a scoped `Target`. This
-keeps the plan in memory for small inputs. Set a record limit
-appropriate for your process. A batch size limits target reads and writes,
-while the preview retains data proportional to the input.
-
-This example uses the product profile above. The application supplies a
-`load` function and a `write` function bound to the same authorized store
-and supplier. See the [Laravel SQLite example](integration/preview_test.go)
-for both callbacks, transaction handling and conflict checks.
+The [working CSV test](integration/csv_test.go) reads this
+[six-row catalog](integration/testdata/catalog.csv). After staging, use
+the profile defined above to bind any subset of the source columns.
 
 ```go
-target := importer.Target[ProductInput, string]{
-    Key: func(p ProductInput) (string, bool) { return p.SKU, p.SKU != "" },
-    Load: load,
-    Write: write,
-    BatchSize: 500,
+func prepareCatalog(ctx context.Context, run *importer.Run) (*importer.Report[ProductInput], error) {
+    mapper, err := productProfile().Bind(map[string]string{
+        "urun_kodu": "sku", "birim_fiyat": "price_minor", "adet": "stock",
+    })
+    if err != nil {
+        return nil, err
+    }
+    return importer.Prepare(ctx, run, mapper, importer.Unique("sku"))
 }
-plan, err := importer.Preview(ctx, mapper, src, target)
-if err != nil {
-    return err
-}
-summary := plan.Summary()
-changes := plan.Changes(0, 25)
-rejected := plan.Errors(0, 25)
 ```
 
-The preview closes the entire source before looking up target rows. It never
-calls `Write`. A read, close, rule execution or lookup failure returns no plan.
-For each page, pass the last item's `Position.Number` as the next cursor.
-Changes include the scoped key, source position, new-record flag, before and
-after values, and sorted names of changed fields. Each rejected record counts
-once, even if it has several issues.
+| Call | Read | Valid | Invalid | Duplicates |
+| --- | --- | --- | --- | --- |
+| `Prepare(ctx, run, mapper)` | 6 | 5 | 1 | 0 |
+| `Prepare(ctx, run, mapper, importer.Unique("sku"))` | 6 | 5 | 1 | 2 |
 
-The [six-record example](integration/preview_test.go) has the following outcome
-after the application explicitly approves the valid rows.
+`report.Summary(ctx)` counts records. One negative stock fails validation.
+Both occurrences of `E-05` remain valid and retain their individual prices.
+The duplicate count overlaps the valid and invalid counts. The application
+decides how to handle these records.
 
-| Preview | Read | New | Changed | Unchanged | Rejected | Writes on approval |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| First pass | 6 | 1 | 1 | 1 | 3 | 2 |
-| Same input again | 6 | 0 | 0 | 3 | 3 | 0 |
+- Omit `Unique` to skip key generation and duplicate detection. Provide
+  one key made up of one or more distinct mapped field names. For a profile
+  with both fields, `importer.Unique("distributor_code", "sku")` compares the
+  entire tuple. Use profile names, even when the file uses different headers.
+- All occurrences are flagged across the entire report after conversion,
+  including the first. A field with an issue cannot supply a key. An unrelated
+  issue can coexist with a duplicate flag. Keys use SHA-256 over an ordered
+  JSON tuple. Timestamps compare in UTC and decimal keys ignore trailing
+  fractional zeros. The prepared values keep their original scale.
+- Prepared fields are flat exported strings, booleans, integers, Laravel
+  decimals or times. Use a dedicated input struct with stable JSON tags.
+  Only mapped fields are populated. Invalid records carry issues and a zero
+  value. Use the same position in the raw run to inspect the original data.
+- Every preparation creates a new report ID. A failed rule execution or
+  storage error discards that attempt. Previous reports and the source stay
+  available until expiry. Preparing again reuses the saved rows without
+  opening the input stream.
 
-### Identity and comparison
+### Read and reopen
 
-- Derive the key from converted identity fields. Return false for an unusable
-  identity. The key function also sees partial inputs when another field failed
-  conversion. All occurrences of a repeated key are rejected, even across batches.
-- Use strings, booleans, integers, or arrays and structs of these types as keys.
-  A struct key preserves the boundaries of composite identifiers. Match your
-  database's uniqueness rules in the application.
-- Use flat exported fields named by the profile's JSON keys. Preview supports
-  strings, booleans, integers, Laravel decimals and Go times. Decimals compare
-  by amount and timestamps by instant. Unmanaged fields are excluded from both
-  snapshots. Keys absent from the source never cause deletions.
-
-### Approval and conflicts
-
-1. Show the proposed changes and errors to the authorized user. Keep the plan
-   private to the application and its original scope. Omitting `Write` makes it
-   read-only.
-2. On approval, call `plan.Apply(ctx)`. Rejected records block the entire write
-   with `importer.ErrRejectedRows`. Use `plan.ApplyValid(ctx)` only if the user
-   explicitly accepts skipping every rejected record.
-3. The plan rechecks each batch against its snapshot. The application writer
-   must also check the previous values and unique keys **inside its transaction**,
-   returning `importer.ErrTargetChanged` on a conflict. Update only managed
-   fields. A failed batch must be rolled back by the writer.
-4. Inspect `Written`, `Remaining` and the returned error. Earlier committed
-   batches survive a later failure. Once a write attempt starts the plan is
-   single-use, even across concurrent calls. Build a fresh preview to recover.
-
-## Save a preview in the database
-
-Use `importer.Stage` when approval may happen in a later request or when the
-source is too large for an in-memory plan. Register `importer.New()` as above
-and run `laravel migrate` in the application. The two [package migrations](migrations)
-create `importer_runs` for identity, state and counts, and `importer_rows` for
-temporary input and report entries. Use a persistent database shared by the
-processes that review and approve runs. Enable foreign key enforcement for
-cascading cleanup.
-
-In the first request, authorize the user and create the scoped target as in
-the [catalog test](integration/run_test.go). Use a fresh reader for this call.
+Store the source and report IDs in the application. In another request or
+worker, authorize the same scope before calling `OpenRun`. Use the same
+input type when reopening a report. A saved report can be read without
+running its converters or validation rules again.
 
 ```go
-identity := importer.Identity{
-    Scope: "store-1/acme", Target: "catalog", Profile: "products", Version: "v1",
+func readResults(ctx context.Context, scope, sourceID, reportID string,
+    visit func(importer.Result[ProductInput]) error,
+) error {
+    run, err := importer.OpenRun(ctx, sourceID, scope)
+    if err != nil {
+        return err
+    }
+    report, err := importer.OpenReport[ProductInput](ctx, run, reportID)
+    if err != nil {
+        return err
+    }
+    var after int64
+    for {
+        rows, err := report.Rows(ctx, after, 500)
+        if err != nil || len(rows) == 0 {
+            return err
+        }
+        for _, row := range rows {
+            if err := visit(row); err != nil {
+                return err
+            }
+            after = row.Position.Number
+        }
+    }
 }
-run, err := importer.Stage(ctx, identity, mapper, src, target)
-if err != nil {
-    return "", err
-}
-return run.ID(), nil
 ```
 
-On each subsequent request, authorize access again. Rebuild the identity,
-mapper and target from trusted application data. The ID alone grants no
-access. Bind both callbacks to the same store and supplier used in the scope.
-In the example, `present` is the application's review function.
+`Rows`, `Errors` and `Duplicates` take a source record number as their
+exclusive cursor and return up to 500 records in source order. Start at zero
+and advance with the last result's `Position.Number`. Use `row.Duplicate`
+and `row.Issues` independently. Only the application knows how to compare
+results with existing data or route them to destination tables.
 
-```go
-run, err := importer.OpenRun(ctx, id, identity, mapper, target)
-if err != nil {
-    return err
-}
-info, err := run.Info(ctx)
-if err != nil {
-    return err
-}
-changes, err := run.Changes(ctx, 0, 25)
-if err != nil {
-    return err
-}
-rejected, err := run.Errors(ctx, 0, 25)
-if err != nil {
-    return err
-}
-return present(info, changes, rejected)
-```
+### Storage, retention and upgrades
 
-- The run becomes `ready` after the source closes successfully and comparison
-  finishes. Approval uses the saved values without reopening the source.
-  `info.SourceHash` is SHA-256 over an ordered stream of JSON field maps,
-  each followed by a newline. File bytes and source locations are excluded.
-- Changes to scope, target, profile, version, Go types, field bindings or
-  defaults prevent reopening. Bump `Version` when changing validation,
-  transformations, normalization, key logic or the meaning of a destination.
-  The package cannot identify changes to function bodies. Use deterministic
-  JSON representations for input values and keys. Export composite key fields.
-- The database index finds duplicate keys across batches. Staging and target
-  calls use up to 500 records per batch. Size individual records in the reader.
-  Use the last returned `Position.Number` as the next cursor for `Changes`,
-  `Errors` and `Committed`. Each page holds at most 500 entries.
+`importer_rows` holds the staged source and its prepared rows under separate
+IDs. `importer_runs` holds metadata. Each additional report uses additional
+storage. All raw columns, including potentially sensitive data, remain in
+the database. Limit access and schedule cleanup according to your data policy.
 
-### Approve a saved run
+`IMPORTER_RETENTION` defaults to 24h. Configure it through the environment
+or `Config.Retention`. The timer starts when the source becomes ready.
+Reports share its expiry. Applications receive `importer.ErrRunUnavailable`
+for inaccessible or expired records. Run `laravel importer:prune` or call
+`importer.Prune(ctx)` from a trusted maintenance task across all scopes.
+Cleanup counts each expired source and report separately. Unfinished runs
+are skipped. After a process crash, confirm the worker has stopped before
+removing abandoned rows through their parent `importer_runs` record.
 
-After explicit approval, reopen the run and call `run.Apply(ctx)` or, to
-accept skipping all rejected rows, `run.ApplyValid(ctx)`. A conditional
-database update lets one caller move the run from `ready` to `applying`.
-A competing approval receives `importer.ErrPlanUsed`.
-
-Each batch runs in a Laravel `db.Transaction`. Use the supplied context and
-the same database connection for both `Load` and conditional `Write`. Avoid
-wrapping the entire import in an outer transaction. The target writes and
-progress cursor commit together. Keep external effects such as indexing
-outside the transaction. Read `run.Committed(ctx, after, limit)` for the
-changes that have committed so far.
-
-On success the run is `applied`. A conflict or failed write rolls back that
-batch, stops the run and marks it `failed`. Earlier batches remain committed.
-`info.Applied.Written` counts them. The next `info.FailedBatch` changes after
-`info.LastRecord` belong to the failed group. Subtract that group from
-`info.Applied.Remaining` to count changes that were never attempted.
-Review the cause and create a fresh preview to recover.
-
-### Retention and cleanup
-
-Set `IMPORTER_RETENTION=24h` (the default) or override `Config.Retention` with
-a positive Go duration. The lifetime starts when the preview becomes ready.
-Expired or inaccessible runs return `importer.ErrRunUnavailable`.
-
-Schedule `laravel importer:prune` or call `importer.Prune(ctx)` from a trusted
-maintenance task. It removes expired ready, applied and failed runs across
-all scopes. Reports contain projected before and after values in plain JSON.
-Restrict database access, account for storage proportional to the input and
-set retention to match your data policy.
-
-The cleanup command skips `reading` and `applying` runs. After a process
-crash, flag runs with no activity for a full retention interval for manual
-review (`updated_ns` is Unix time in nanoseconds). Confirm that the worker
-has stopped and inspect `written` and `last_record`. An administrator can
-then remove abandoned staging data by deleting that run with a condition on
-its ID, observed state and unchanged `updated_ns`. A fresh preview will
-compare against any previously committed writes.
+**Pre-release API change** — The previous target comparison, approval and
+write APIs have been removed. Finish outstanding approvals on the old version
+before upgrading. Run the new forward migration with `laravel migrate`.
+Old previews lack the original source fields and cannot be reopened as staged
+sources. Restage from the original files. Expired legacy reports remain
+eligible for cleanup.
 
 ## Local checks
 
@@ -458,7 +399,7 @@ GOWORK=off go -C examples/legacyreader test -race -count=1 -cover ./...
 ```
 
 Tests use isolated in-memory and file-backed SQLite databases, including
-[approval in a second process](integration/persistence_test.go). No external
+[preparation in a second process](integration/persistence_test.go). No external
 service is required. Run the example command separately because the root
 `./...` pattern stops at nested module boundaries.
 
@@ -469,12 +410,7 @@ generated records, run the [SQLite benchmark](integration/stream_test.go).
 go test ./integration -run '^$' -bench '^BenchmarkStageAndPage$' -benchtime=1x
 ```
 
-It creates a temporary database per run, looks up keys against an empty
-in-memory target and checks every change. It excludes file parsing, real
-target queries and approval writes. Allow space for both input and report
-data, especially when the temporary directory uses a RAM-backed filesystem.
-Go removes the benchmark's temporary database when the benchmark finishes
-normally. The application maintenance command only manages saved runs in
-the configured application database.
-
-Developed with assistance from OpenAI Codex.
+Each run creates a temporary database, stages generated records, prepares
+one report with a duplicate spanning the first and last records, and pages
+through all results. Allow space for both source and report rows. Go removes
+the benchmark database after a normal run.

@@ -58,8 +58,7 @@ type binding[T any] struct {
 	field          Field[T]
 }
 
-// Bind checks a source-to-target mapping before opening a reader. Every profile
-// field must have exactly one binding. Unmapped input columns are ignored.
+// Bind requires one source per profile field. Extra input columns are ignored.
 func (p Profile[T]) Bind(mapping map[string]string) (*Mapper[T], error) {
 	if reflect.TypeFor[T]().Kind() != reflect.Struct {
 		return nil, errors.New("importer: a profile requires a struct input")
@@ -98,9 +97,10 @@ func (p Profile[T]) Bind(mapping map[string]string) (*Mapper[T], error) {
 
 // Result is one mapped record. Value is the zero value of T when Issues is nonempty.
 type Result[T any] struct {
-	Position reader.Position
-	Value    T
-	Issues   []Issue
+	Position  reader.Position
+	Duplicate bool
+	Value     T
+	Issues    []Issue
 }
 
 // Issue identifies the source column and profile field without exposing raw data.
@@ -137,7 +137,7 @@ func (m *Mapper[T]) Map(ctx context.Context, row reader.Record) (Result[T], erro
 	return m.mapInto(ctx, row, new(T))
 }
 
-// Preview needs the converted key even when an unrelated field fails. Keep
+// Duplicate detection needs the converted key even when an unrelated field fails. Keep
 // partially populated inputs private and never return them as successful rows.
 func (m *Mapper[T]) mapInto(ctx context.Context, row reader.Record, input *T) (Result[T], error) {
 	result := Result[T]{Position: row.Position}

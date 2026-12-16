@@ -39,87 +39,148 @@ func stageOnDisk(t *testing.T, path string) string {
 	app := fileApp(t, path)
 	defer app.Close()
 	ctx := app.Context(t.Context())
-	ms := append([]db.Migration{{Name: "create_products", Run: createProducts}}, migrations.All...)
-	migrator := db.Migrator{DB: db.From(ctx), Migrations: ms}
+	migrator := db.Migrator{DB: db.From(ctx), Migrations: migrations.All}
 	if _, err := migrator.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if n, err := migrator.Migrate(ctx); err != nil || n != 0 {
 		t.Fatal(n, err)
 	}
-	src := readertest.New(product("0007", "12,50", "2"))
-	run, err := importer.Stage(ctx, identity(), catalogMapper(t), src, catalogTarget("magaza-1", "acme", 1))
+	run, err := importer.Stage(ctx, scope, readertest.New(product("0007", "12,50", "2")))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return run.ID()
 }
 
-func TestApprovalAfterProcessRestart(t *testing.T) {
+func TestPrepareAfterProcessRestart(t *testing.T) {
 	if id := os.Getenv("IMPORTER_TEST_REOPEN_ID"); id != "" {
 		app := fileApp(t, os.Getenv("IMPORTER_TEST_REOPEN_DB"))
 		defer app.Close()
 		ctx := app.Context(t.Context())
-		run, err := importer.OpenRun(ctx, id, identity(), catalogMapper(t), catalogTarget("magaza-1", "acme", 2))
+		run, err := importer.OpenRun(ctx, id, scope)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if applied, err := run.Apply(ctx); err != nil || applied.Written != 1 {
-			t.Fatal(applied, err)
+		report, err := importer.Prepare(ctx, run, catalogMapper(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(os.Getenv("IMPORTER_TEST_REPORT"), []byte(report.ID()), 0600); err != nil {
+			t.Fatal(err)
 		}
 		return
 	}
-	path := filepath.Join(t.TempDir(), "catalog.sqlite")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "catalog.sqlite")
+	file := filepath.Join(dir, "report.txt")
 	id := stageOnDisk(t, path)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestApprovalAfterProcessRestart$")
-	cmd.Env = append(os.Environ(), "IMPORTER_TEST_REOPEN_ID="+id, "IMPORTER_TEST_REOPEN_DB="+path)
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPrepareAfterProcessRestart$")
+	cmd.Env = append(os.Environ(), "IMPORTER_TEST_REOPEN_ID="+id, "IMPORTER_TEST_REOPEN_DB="+path, "IMPORTER_TEST_REPORT="+file)
 	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("approval process: %v\n%s", err, output)
+		t.Fatalf("prepare process: %v\\n%s", err, output)
 	}
 	app := fileApp(t, path)
 	defer app.Close()
 	ctx = app.Context(ctx)
-	run, err := importer.OpenRun(ctx, id, identity(), catalogMapper(t), catalogTarget("magaza-1", "acme", 1))
+	run, err := importer.OpenRun(ctx, id, scope)
 	if err != nil {
 		t.Fatal(err)
 	}
-	info, err := run.Info(ctx)
-	if err != nil || info.State != "applied" || info.Applied.Written != 1 {
-		t.Fatal(info, err)
+	rid, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
 	}
-	amount, err := db.SelectOne[int64](ctx, "select price_minor from products where sku=?", "0007")
-	if err != nil || amount != 1250 {
-		t.Fatal(amount, err)
+	report, err := importer.OpenReport[productInput](ctx, run, string(rid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := report.Rows(ctx, 0, 1)
+	if err != nil || len(page) != 1 || page[0].Value.PriceMinor != 1250 {
+		t.Fatal(page, err)
 	}
 }
 
-func TestTwoApplicationsRaceToApprove(t *testing.T) {
+func TestConcurrentReportsAreIndependent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "race.sqlite")
 	id := stageOnDisk(t, path)
 	start := make(chan struct{})
-	results := make(chan error, 2)
+	type outcome struct {
+		id  string
+		err error
+	}
+	results := make(chan outcome, 2)
+	mapper := catalogMapper(t)
 	for range 2 {
 		app := fileApp(t, path)
 		defer app.Close()
 		ctx := app.Context(t.Context())
-		run, err := importer.OpenRun(ctx, id, identity(), catalogMapper(t), catalogTarget("magaza-1", "acme", 1))
+		run, err := importer.OpenRun(ctx, id, scope)
 		if err != nil {
 			t.Fatal(err)
 		}
 		go func() {
 			<-start
-			_, err := run.Apply(ctx)
-			results <- err
+			report, err := importer.Prepare(ctx, run, mapper)
+			if err != nil {
+				results <- outcome{err: err}
+				return
+			}
+			results <- outcome{id: report.ID()}
 		}()
 	}
 	close(start)
-	first, second := <-results, <-results
-	if first == nil {
-		first, second = second, first
+	a, b := <-results, <-results
+	if a.err != nil || b.err != nil || a.id == b.id {
+		t.Fatal(a, b)
 	}
-	if second != nil || !errors.Is(first, importer.ErrPlanUsed) {
-		t.Fatalf("approvals: %v, %v", first, second)
+}
+
+func TestUpgradePreservesLegacyRowsWithoutReopeningThem(t *testing.T) {
+	app := fileApp(t, filepath.Join(t.TempDir(), "upgrade.sqlite"))
+	defer app.Close()
+	ctx := app.Context(t.Context())
+	mgr := db.Migrator{DB: db.From(ctx), Migrations: migrations.All[:2]}
+	if _, err := mgr.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Table("importer_runs").Insert(ctx, db.Values{
+		"run_id": "old", "scope_hash": "old", "binding_hash": "old", "profile_name": "test", "profile_version": "1",
+		"target_name": "catalog", "state": "ready", "updated_ns": 1, "expires_ns": 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Table("importer_rows").Insert(ctx, db.Values{
+		"run_id": "old", "kind": "change", "record_no": 1, "key_hash": "", "payload": "legacy",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.Migrations = migrations.All
+	if n, err := mgr.Migrate(ctx); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	if payload, err := db.SelectOne[string](ctx, "select payload from importer_rows where run_id='old'"); err != nil || payload != "legacy" {
+		t.Fatal(payload, err)
+	}
+	if _, err := importer.OpenRun(ctx, "old", scope); !errors.Is(err, importer.ErrRunUnavailable) {
+		t.Fatal(err)
+	}
+	if _, err := importer.Stage(ctx, scope, readertest.New(product("0007", "12,50", "2"))); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := importer.Prune(ctx); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+}
+
+func TestUpgradeFailsOnMissingBaseSchema(t *testing.T) {
+	app := fileApp(t, filepath.Join(t.TempDir(), "missing.sqlite"))
+	defer app.Close()
+	ctx := app.Context(t.Context())
+	mgr := db.Migrator{DB: db.From(ctx), Migrations: migrations.All[2:3]}
+	if _, err := mgr.Migrate(ctx); err == nil {
+		t.Fatal("unexpected success")
 	}
 }

@@ -42,7 +42,7 @@ A-01|139,50|8
 ## Use the same profile
 
 Choose the reader and bind its field names in the application. This snippet
-uses the product profile, authorized target and identity from the catalog test.
+uses the product profile and scope from the catalog test.
 
 ```go
 mapper, err := productProfile().Bind(map[string]string{
@@ -52,19 +52,23 @@ if err != nil {
     return err
 }
 src := legacyreader.New(input)
-run, err := importer.Stage(ctx, identity, mapper, src, catalogTarget())
+run, err := importer.Stage(ctx, "store-1/acme", src)
 if err != nil {
     return err
 }
-return showPreview(run.ID())
+report, err := importer.Prepare(ctx, run, mapper, importer.Unique("sku"))
+if err != nil {
+    return err
+}
+return showReport(run.ID(), report.ID())
 ```
 
-Here `showPreview` is the application's review step. No format registration
+Here `showReport` is the application's review step. No format registration
 is required. Use a fresh reader for each attempt.
 
 Run [readertest.Check](../../reader/readertest/check.go) on a small fixture
 and [test malformed input and cancellation](reader_test.go) separately.
-The catalog test compares changes and errors with an in-memory reader. Of
-six records, one is new, one changes, one matches and three are rejected.
-Approving only the valid rows writes two products. Repeating the import
-writes zero. A malformed line aborts the entire preview.
+The catalog test compares converted results and errors with an in-memory
+reader. Five of six records are valid. Both occurrences of the repeated SKU
+are flagged and retained. The negative stock produces one issue. A malformed
+line aborts staging and leaves no partial source.

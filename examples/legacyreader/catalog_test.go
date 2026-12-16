@@ -1,12 +1,7 @@
 package legacyreader_test
 
 import (
-	"context"
-	"database/sql"
-	"errors"
 	"io"
-	"reflect"
-	"slices"
 	"strings"
 	"testing"
 
@@ -14,7 +9,6 @@ import (
 	"go.laravel.com/db"
 	"go.laravel.com/db/sqlite"
 	"go.laravel.com/laraveltest"
-	"go.laravel.com/schema"
 	"go.laravel.com/validation"
 	"go.laravel.com/validation/rule"
 
@@ -52,57 +46,7 @@ func newCatalog(t *testing.T) *laraveltest.Client {
 	return laraveltest.New(t, laravel.Options{
 		Drivers:  []db.Driver{sqlite.Driver},
 		Packages: []laravel.Package{importer.New()},
-		Migrations: []db.Migration{{Name: "create_products", Run: func(ctx context.Context) error {
-			return schema.Create(ctx, "products", func(table *schema.Blueprint) {
-				table.String("sku").Primary()
-				table.BigInteger("price_minor")
-				table.BigInteger("stock")
-			})
-		}}},
 	}, laraveltest.Env(map[string]string{"DATABASE_URL": "sqlite::memory:"}), laraveltest.RefreshDatabase)
-}
-
-// The example isolates one store per database. Run.ApplyValid supplies the transaction context.
-func catalogTarget() importer.Target[productInput, string] {
-	return importer.Target[productInput, string]{
-		BatchSize: 1,
-		Key:       func(p productInput) (string, bool) { return p.SKU, p.SKU != "" },
-		Load: func(ctx context.Context, keys []string) (map[string]productInput, error) {
-			rows, err := db.Select[productInput](ctx, "select sku, price_minor, stock from products where sku in (?)", db.In(keys))
-			if err != nil {
-				return nil, err
-			}
-			found := make(map[string]productInput, len(rows))
-			for _, p := range rows {
-				found[p.SKU] = p
-			}
-			return found, nil
-		},
-		Write: func(ctx context.Context, changes []importer.Change[productInput, string]) error {
-			for _, change := range changes {
-				var result sql.Result
-				var err error
-				if change.New {
-					result, err = db.Exec(ctx, `insert into products (sku, price_minor, stock)
-						values (?, ?, ?) on conflict(sku) do nothing`, change.Key, change.After.PriceMinor, change.After.Stock)
-				} else {
-					result, err = db.Exec(ctx, `update products set price_minor=?, stock=?
-						where sku=? and price_minor=? and stock=?`, change.After.PriceMinor, change.After.Stock, change.Key, change.Before.PriceMinor, change.Before.Stock)
-				}
-				if err != nil {
-					return err
-				}
-				n, err := result.RowsAffected()
-				if err != nil {
-					return err
-				}
-				if n != 1 {
-					return importer.ErrTargetChanged
-				}
-			}
-			return nil
-		},
-	}
 }
 
 const feed = `A-01|139,50|8
@@ -126,99 +70,46 @@ func memoryFeed() reader.Reader {
 	)
 }
 
-var identity = importer.Identity{Scope: "store-1/acme", Target: "catalog", Profile: "products", Version: "v1"}
-
 func TestCatalog(t *testing.T) {
-	client := newCatalog(t)
-	ctx := client.Context()
-	if err := db.Table("products").Insert(ctx,
-		db.Values{"sku": "A-01", "price_minor": 12950, "stock": 8},
-		db.Values{"sku": "C-03", "price_minor": 4500, "stock": 2},
-		db.Values{"sku": "Z-99", "price_minor": 9000, "stock": 7},
-	); err != nil {
-		t.Fatal(err)
-	}
-
-	profile := productProfile()
-	memory, err := profile.Bind(map[string]string{"code": "sku", "price": "price_minor", "quantity": "stock"})
+	c := newCatalog(t)
+	ctx := c.Context()
+	src := legacyreader.New(strings.NewReader(feed))
+	run, err := importer.Stage(ctx, "store-1/acme", src)
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy, err := profile.Bind(map[string]string{"kod": "sku", "fiyat": "price_minor", "stok": "stock"})
+	mapper, err := productProfile().Bind(map[string]string{"kod": "sku", "fiyat": "price_minor", "stok": "stock"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	target := catalogTarget()
-	for pass, want := range []importer.Summary{
-		{Read: 6, New: 1, Changed: 1, Unchanged: 1, Rejected: 3},
-		{Read: 6, Unchanged: 3, Rejected: 3},
-	} {
-		plan, err := importer.Preview(ctx, memory, memoryFeed(), target)
-		if err != nil {
-			t.Fatal(err)
-		}
-		src := legacyreader.New(strings.NewReader(feed))
-		run, err := importer.Stage(ctx, identity, legacy, src, target)
-		if err != nil {
-			t.Fatal(err)
-		}
-		info, err := run.Info(ctx)
-		if err != nil || info.Summary != want || plan.Summary() != want {
-			t.Fatalf("pass %d: stored=%+v memory=%+v err=%v", pass+1, info.Summary, plan.Summary(), err)
-		}
-		compareReports(t, ctx, plan, run)
-		if _, err := run.Apply(ctx); !errors.Is(err, importer.ErrRejectedRows) {
-			t.Fatal(err)
-		}
-		if pass == 0 {
-			client.AssertDatabaseCount("products", 3)
-			client.AssertDatabaseHas("products", db.Values{"sku": "A-01", "price_minor": 12950})
-		}
-		applied, err := run.ApplyValid(ctx)
-		if err != nil || applied != (importer.Applied{Written: want.New + want.Changed}) {
-			t.Fatal(applied, err)
-		}
-		got, err := db.Select[productInput](ctx, "select sku, price_minor, stock from products order by sku")
-		if err != nil || !slices.Equal(got, []productInput{
-			{"0007", 2490, 3}, {"A-01", 13950, 8}, {"C-03", 4500, 2}, {"Z-99", 9000, 7},
-		}) {
-			t.Fatal(got, err)
-		}
-	}
-}
-
-func compareReports(t *testing.T, ctx context.Context, plan *importer.Plan[productInput, string], run *importer.Run[productInput, string]) {
-	t.Helper()
-	changes, err := run.Changes(ctx, 0, 6)
+	report, err := importer.Prepare(ctx, run, mapper, importer.Unique("sku"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := plan.Changes(0, 6)
-	if len(changes) != len(want) {
-		t.Fatalf("changes=%+v, want %+v", changes, want)
+	summary, err := report.Summary(ctx)
+	if err != nil || summary != (importer.Summary{Read: 6, Valid: 5, Invalid: 1, Duplicates: 2}) {
+		t.Fatal(summary, err)
 	}
-	for i, change := range changes {
-		want[i].Position.Line = want[i].Position.Number
-		if !reflect.DeepEqual(change, want[i]) {
-			t.Fatalf("change=%+v, want %+v", change, want[i])
+	rows, err := report.Rows(ctx, 0, 6)
+	if err != nil || len(rows) != 6 {
+		t.Fatal(rows, err)
+	}
+	memory, err := productProfile().Bind(map[string]string{"code": "sku", "price": "price_minor", "quantity": "stock"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = memory.Read(ctx, memoryFeed(), func(want importer.Result[productInput]) error {
+		got := rows[want.Position.Number-1]
+		if got.Position.Line != want.Position.Number || got.Value != want.Value || got.Duplicate != (want.Position.Number >= 5) || len(got.Issues) != len(want.Issues) {
+			t.Fatal(got, want)
 		}
-	}
-
-	issues, err := run.Errors(ctx, 0, 6)
-	reference := plan.Errors(0, 6)
-	if err != nil || len(issues) != 3 || len(reference) != 3 {
-		t.Fatal(issues, err)
-	}
-	for i, code := range []string{"invalid_stock", "duplicate_key", "duplicate_key"} {
-		row := issues[i]
-		if row.Position.Number != int64(i+4) || row.Position.Line != row.Position.Number ||
-			len(row.Issues) != 1 || row.Issues[0].Code != code ||
-			len(reference[i].Issues) != 1 || reference[i].Issues[0].Code != code || reference[i].Position.Number != row.Position.Number {
-			t.Fatal(row, reference[i])
+		if len(got.Issues) > 0 && (got.Issues[0].Source != "stok" || got.Issues[0].Code != "invalid_stock") {
+			t.Fatal(got)
 		}
-	}
-	if issues[0].Issues[0].Source != "stok" {
-		t.Fatal(issues[0])
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -243,10 +134,6 @@ func (s *watchedReader) Close() error {
 }
 
 func TestStageOwnsTheReaderOnly(t *testing.T) {
-	mapper, err := productProfile().Bind(map[string]string{"kod": "sku", "fiyat": "price_minor", "stok": "stock"})
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, test := range []struct {
 		name, input string
 		valid       bool
@@ -259,7 +146,7 @@ func TestStageOwnsTheReaderOnly(t *testing.T) {
 			stream := &borrowedStream{Reader: strings.NewReader(test.input)}
 			defer stream.Close()
 			src := &watchedReader{Reader: legacyreader.New(stream)}
-			run, err := importer.Stage(client.Context(), identity, mapper, src, catalogTarget())
+			run, err := importer.Stage(client.Context(), "store-1/acme", src)
 			if (run != nil) != test.valid || (err == nil) != test.valid || src.closes != 1 || stream.closes != 0 {
 				t.Fatal(run, err, src.closes, stream.closes)
 			}
@@ -270,7 +157,7 @@ func TestStageOwnsTheReaderOnly(t *testing.T) {
 				client.AssertDatabaseCount("importer_runs", 0)
 				client.AssertDatabaseCount("importer_rows", 0)
 			}
-			client.AssertDatabaseCount("products", 0)
+
 		})
 	}
 }

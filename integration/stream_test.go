@@ -54,56 +54,48 @@ func checkStagedCatalog(t testing.TB, n int) {
 		t.Fatal(err)
 	}
 	src := &generatedCatalog{size: n}
-	target := catalogTarget("magaza-1", "acme", 0)
-	requested := 0
-	target.Load = func(ctx context.Context, keys []string) (map[string]productInput, error) {
-		if !src.closed || len(keys) > 500 {
-			t.Fatalf("closed=%t, keys=%d", src.closed, len(keys))
-		}
-		requested += len(keys)
-		return nil, nil
+	run, err := importer.Stage(ctx, scope, src)
+	if err != nil || !src.closed {
+		t.Fatal(err, src.closed)
 	}
-	run, err := importer.Stage(ctx, identity(), catalogMapper(t), src, target)
+	report, err := importer.Prepare(ctx, run, catalogMapper(t), importer.Unique("sku"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	info, err := run.Info(ctx)
-	if err != nil || info.Summary != (importer.Summary{Read: n, New: n - 2, Rejected: 2}) || requested != n-2 {
-		t.Fatal(info, requested, err)
+	info, err := report.Summary(ctx)
+	if err != nil || info != (importer.Summary{Read: n, Valid: n, Duplicates: 2}) {
+		t.Fatal(info, err)
 	}
-	issues, err := run.Errors(ctx, 0, 10)
-	if err != nil || len(issues) != 2 || issues[0].Position.Number != 1 || issues[1].Position.Number != int64(n) {
-		t.Fatal(issues, err)
+	repeated, err := report.Duplicates(ctx, 0, 10)
+	if err != nil || len(repeated) != 2 || repeated[0].Position.Number != 1 || repeated[1].Position.Number != int64(n) {
+		t.Fatal(repeated, err)
 	}
-	page, err := run.Changes(ctx, 0, n)
-	if err != nil || len(page) != 500 {
-		t.Fatalf("page size=%d err=%v", len(page), err)
-	}
-	var cursor int64
-	read := 0
+	var after int64
 	for {
-		changes, err := run.Changes(ctx, cursor, 197)
-		if err != nil {
-			t.Fatal(err)
+		rows, err := report.Rows(ctx, after, 1000)
+		if err != nil || len(rows) > 500 {
+			t.Fatal(len(rows), err)
 		}
-		if len(changes) == 0 {
+		if len(rows) == 0 {
 			break
 		}
-		for _, change := range changes {
-			read++
-			if change.Position.Number != int64(read+1) || change.Key != strconv.Itoa(read+1) {
-				t.Fatalf("unexpected change %+v", change)
+		for _, row := range rows {
+			after++
+			sku := strconv.FormatInt(after, 10)
+			if int(after) == n {
+				sku = "1"
+			}
+			if row.Position.Number != after || row.Value.SKU != sku || row.Duplicate != (after == 1 || int(after) == n) {
+				t.Fatal(after, row)
 			}
 		}
-		cursor = changes[len(changes)-1].Position.Number
 	}
-	if read != n-2 {
-		t.Fatalf("paged %d records, want %d", read, n-2)
+	if int(after) != n {
+		t.Fatal(after)
 	}
 }
 
-// BenchmarkStageAndPage measures a complete SQLite-backed preview and report
-// traversal with an empty target. Run each size with -benchtime=1x for peak RSS.
+// BenchmarkStageAndPage stages, prepares and reads all rows from SQLite.
 func BenchmarkStageAndPage(b *testing.B) {
 	for _, size := range []int{10000, 100000, 1000000} {
 		b.Run(strconv.Itoa(size), func(b *testing.B) {
