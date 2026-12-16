@@ -77,7 +77,10 @@ without delivering it to the callback. Use `errors.Is` to check the error.
 ## Add a reader
 
 Implement [reader.Reader](reader/reader.go) in your own package and pass it
-directly to `Read`. No global registration is required.
+directly to `Read`, `Preview` or `Stage`. No global registration is required.
+The [standalone reader guide](examples/legacyreader/README.md) shows how a
+separate Go module handles a supplier feed and uses the same product profile
+as an in-memory reader.
 
 - `Next(ctx)` returns one independent record with a one-based position.
   Preserve numbers as text and distinguish missing fields from explicit nulls.
@@ -368,14 +371,20 @@ compare against any previously committed writes.
 go mod tidy -diff
 test -z "$(gofmt -l .)"
 go vet ./...
-coverage=$(mktemp)
-go test -race -count=1 -coverpkg=./... -coverprofile="$coverage" ./...
-go tool cover -func="$coverage" | tail -1
+(
+    set -e
+    coverage=$(mktemp)
+    trap 'rm -f "$coverage"' EXIT
+    go test -race -count=1 -coverpkg=./... -coverprofile="$coverage" ./...
+    go tool cover -func="$coverage" | tail -1
+)
+GOWORK=off go -C examples/legacyreader test -race -count=1 -cover ./...
 ```
 
 Tests use isolated in-memory and file-backed SQLite databases, including
 [approval in a second process](integration/persistence_test.go). No external
-service is required.
+service is required. Run the example command separately because the root
+`./...` pattern stops at nested module boundaries.
 
 To measure staging and report pagination for 10,000, 100,000 and 1,000,000
 generated records, run the [SQLite benchmark](integration/stream_test.go).
@@ -388,5 +397,8 @@ It creates a temporary database per run, looks up keys against an empty
 in-memory target and checks every change. It excludes file parsing, real
 target queries and approval writes. Allow space for both input and report
 data, especially when the temporary directory uses a RAM-backed filesystem.
+Go removes the benchmark's temporary database when the benchmark finishes
+normally. The application maintenance command only manages saved runs in
+the configured application database.
 
 Developed with assistance from OpenAI Codex.
