@@ -1,13 +1,13 @@
 # Importer for Laravel Go
 
 A community package for [Laravel for Go](https://github.com/laravel/go).
-Read records from a custom source in a request, console command or job using
-one application-scoped importer.
+Stream a [CSV catalog](integration/testdata/catalog.csv) or records from a
+custom reader in a request, console command or job.
 
 **Development status** — Read, map and validate records. Preview changes in
 memory or save a preview in the Laravel database for approval in a later
-request or process. SQLite is the tested database. Built-in file readers and
-the first published release are still ahead.
+request or process. CSV is the first built-in file reader. SQLite is the tested
+database. The first release is still in development.
 
 ## Try it locally
 
@@ -188,6 +188,82 @@ A custom converter is a function with signature `func(reader.Value) (V, error)`.
 Pair it with a setter accepting the same type `V` in `importer.Assign`. Keep
 I/O in the application or in Laravel rules so operational errors can stop the
 stream.
+
+## Stream a CSV file from Laravel Storage
+
+Open a stream with `storage.ReadStream` and pass it to the [CSV reader](reader/csv).
+This example uses the product profile above, a trusted identity and the
+application's scoped target. Register the package and run `laravel migrate`
+before staging. Import `context`, `maps`, `slices`, `go.laravel.com/storage`
+and `github.com/icansemiz/laravel-go-importer/reader/csv`.
+
+```go
+func stageCSV(ctx context.Context, path string, id importer.Identity,
+    target importer.Target[ProductInput, string],
+) (*importer.Run[ProductInput, string], error) {
+    mapping := map[string]string{
+        "urun_kodu": "sku", "birim_fiyat": "price_minor", "adet": "stock",
+    }
+    mapper, err := productProfile().Bind(mapping)
+    if err != nil {
+        return nil, err
+    }
+    file, err := storage.ReadStream(ctx, path)
+    if err != nil {
+        return nil, err
+    }
+    defer file.Close()
+
+    src, err := csv.New(ctx, file, csv.Options{
+        Delimiter:       ';',
+        RequiredHeaders: slices.Sorted(maps.Keys(mapping)),
+        MaxBytes:        64 << 20,
+        MaxRecordBytes:  64 << 10,
+        MaxColumns:      32,
+    })
+    if err != nil {
+        return nil, err
+    }
+    return importer.Stage(ctx, id, mapper, src, target)
+}
+```
+
+The [working example](integration/csv_test.go) reads a [six-row catalog](integration/testdata/catalog.csv).
+Its first data row begins on line 2. Staging produces one new product, one
+update, one unchanged product and three rejected records. Approving the
+valid rows writes two products. Importing the same file again writes zero.
+
+### CSV format and limits
+
+- `csv.New` reads the first nonblank record as the header. It accepts UTF-8
+  with an optional leading BOM. Names are trimmed and case-sensitive. Blank
+  names, duplicates, control characters and missing required names fail before
+  staging. `src.Headers()` returns a copy in file order. For optional columns
+  with defaults, list only mandatory names in `RequiredHeaders`.
+- The default delimiter is a comma. Set `Delimiter` explicitly for other
+  formats. Go's `encoding/csv` handles double quotes, doubled quotes, embedded
+  delimiters and multiline fields. It normalizes CRLF to LF and skips blank
+  lines outside quotes. The reader preserves field whitespace, leading zeros
+  and empty strings. All cells are text. The profile handles conversions.
+- A header-only file produces zero rows. An empty file, malformed quotes,
+  invalid UTF-8, inconsistent field counts or exceeded limits abort the
+  preview. Use `errors.Is` with the reader's exported errors or the standard
+  CSV parser errors. `Position.Number` counts data records from one and
+  `Position.Line` identifies each record's first physical line.
+- The importer closes the CSV reader. The caller closes the underlying
+  stream. When using a network stream, configure a deadline on the source
+  to interrupt a blocked read.
+
+| Setting | Default | Scope |
+| --- | --- | --- |
+| `MaxBytes` | Unlimited | Entire input, including a BOM |
+| `MaxRecordBytes` | 1 MiB | Header or one logical record, including line endings and preceding blank lines, excluding the BOM |
+| `MaxColumns` | 1,024 | Header width. Each data record must have that width |
+| `IMPORTER_MAX_RECORDS` | Unlimited | Data records per import across all readers |
+
+The byte limits apply while parsing. The reader may consume one extra byte
+to distinguish an exact limit from an oversized input. Set limits that suit
+the application's input sizes and batch size.
 
 ## Preview changes before approval
 

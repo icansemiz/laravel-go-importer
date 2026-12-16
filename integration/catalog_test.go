@@ -28,16 +28,20 @@ func createProducts(ctx context.Context) error {
 	})
 }
 
-func catalog(t *testing.T) (*laraveltest.Client, []reader.Record) {
+func catalog(t *testing.T, with ...laraveltest.Option) (*laraveltest.Client, []reader.Record) {
 	t.Helper()
+	options := []laraveltest.Option{
+		laraveltest.Env(map[string]string{
+			"DATABASE_URL":         "sqlite::memory:",
+			"IMPORTER_MAX_RECORDS": "6",
+		}),
+		laraveltest.RefreshDatabase,
+	}
 	client := laraveltest.New(t, laravel.Options{
 		Drivers:    []db.Driver{sqlite.Driver},
 		Migrations: []db.Migration{{Name: "create_products", Run: createProducts}},
 		Packages:   []laravel.Package{importer.New()},
-	}, laraveltest.Env(map[string]string{
-		"DATABASE_URL":         "sqlite::memory:",
-		"IMPORTER_MAX_RECORDS": "6",
-	}), laraveltest.RefreshDatabase)
+	}, append(options, with...)...)
 	ctx := client.Context()
 
 	products := initialProducts()
