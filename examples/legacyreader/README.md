@@ -14,8 +14,20 @@ GOWORK=off go -C examples/legacyreader test -race -count=1 -cover ./...
 ```
 
 The example has its own [go.mod](go.mod). Its local `replace` points to the
-checkout while the importer is unpublished. To move it outside the repository,
-point that replacement at your local importer checkout.
+checkout so the example tests changes in the working tree. Run
+`bash scripts/check-consumer.sh` from the repository root to test a copy
+against an archive of the current commit without the replacement.
+
+After the first tag is available, copy this directory into a separate project.
+From that copy, switch to the tagged module and rerun the tests.
+
+```sh
+export GOWORK=off
+go mod edit -dropreplace=github.com/icansemiz/laravel-go-importer
+go mod edit -require=github.com/icansemiz/laravel-go-importer@v0.1.0
+go mod tidy
+go test ./...
+```
 
 ## Implement the contract
 

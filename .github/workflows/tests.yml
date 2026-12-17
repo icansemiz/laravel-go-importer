@@ -1,0 +1,42 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GOWORK: "off"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            examples/legacyreader/go.sum
+      - name: Check formatting and module files
+        run: |
+          test -z "$(gofmt -l .)"
+          go mod tidy -diff
+          go mod verify
+          go -C examples/legacyreader mod tidy -diff
+          go -C examples/legacyreader mod verify
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test -race -count=1 -coverpkg=./... -coverprofile="$RUNNER_TEMP/coverage.out" ./...
+          go tool cover -func="$RUNNER_TEMP/coverage.out" | tail -1
+          go -C examples/legacyreader vet ./...
+          go -C examples/legacyreader test -race -count=1 -cover ./...
+      - name: Check installation in a separate module
+        run: bash scripts/check-consumer.sh

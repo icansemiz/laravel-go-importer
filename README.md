@@ -1,17 +1,16 @@
 # Importer for Laravel Go
 
-A community package for [Laravel for Go](https://github.com/laravel/go).
-Stream a [CSV catalog](integration/testdata/catalog.csv) or records from a
-custom reader in a request, console command or job.
+Importer is an independent community package for
+[Laravel for Go](https://github.com/laravel/go).
+Stream a UTF-8 CSV file into a staging table. Prepare one or more typed
+reports with different column mappings, defaults, conversions, Laravel
+validation rules and optional duplicate keys. The application decides how
+to compare results with business data and where to write them.
 
-Stage all source fields in one shared table. Prepare independent typed reports
-from that source as often as needed. Each report can apply a different mapping,
-transformations, defaults, Laravel validation rules and an optional duplicate
-key. The application owns comparisons with business data and all destination writes.
-
-**Development status** — CSV is the first built-in file reader. The first
-release is in development. Staging and reports use the application's Laravel
-database connection. See the [tested database versions](#database-tests).
+**Before the first release** — The built-in reader handles CSV.
+You can [add a reader](#add-a-reader) for other formats. Staging and reports
+use the application's Laravel database connection. See the [tested database
+versions](#database-tests) and [release notes](CHANGELOG.md).
 
 | Task | API |
 | --- | --- |
@@ -22,60 +21,87 @@ database connection. See the [tested database versions](#database-tests).
 | Read a saved report | `report.Rows`, `report.Errors`, `report.Duplicates`, `report.Summary` |
 | Stream without storing records | `importer.From(ctx).Read` or `mapper.Read` |
 
-## Try it locally
+## Quick start
 
-Use Go 1.27 and `go.laravel.com` v0.3.0. With the application and this checkout
-in sibling directories, add both to a local Go workspace. From the application
-directory, run `go work init . ../laravel-go-importer` for a new workspace or
-`go work use ../laravel-go-importer` for an existing one.
+Use Go 1.27 and `go.laravel.com` v0.3.0. To try the source before the first
+tag, put this checkout next to your Laravel Go application. From the
+application directory run `go work init . ../laravel-go-importer` or, if
+you already have a workspace, `go work use ../laravel-go-importer`.
 
-Import `github.com/icansemiz/laravel-go-importer` in `bootstrap/app.go` and add
-the package to the application's existing `laravel.Options`.
+After the first tag is published, install it from the application directory
+with `go get github.com/icansemiz/laravel-go-importer@v0.1.0`. The tag is
+still pending.
 
-```go
-Packages: []laravel.Package{importer.New()},
-```
+### Stage a file
 
-This small test uses a real Laravel application and a single record held in
-memory. The code stays a string, including the leading zeros.
+Save this as `importer_test.go` in a new `tests/importer` directory in the
+application. This test starts Laravel with SQLite in memory and runs the
+package migrations. It reads a CSV row back from the staging table without
+creating a products table.
 
 ```go
 package importer_test
 
 import (
+	"strings"
 	"testing"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/db"
+	"go.laravel.com/db/sqlite"
 	"go.laravel.com/laraveltest"
 
 	"github.com/icansemiz/laravel-go-importer"
-	"github.com/icansemiz/laravel-go-importer/reader"
-	"github.com/icansemiz/laravel-go-importer/reader/readertest"
+	"github.com/icansemiz/laravel-go-importer/reader/csv"
 )
 
-func TestReadCode(t *testing.T) {
+func TestStageCSV(t *testing.T) {
 	client := laraveltest.New(t, laravel.Options{
+		Drivers:  []db.Driver{sqlite.Driver},
 		Packages: []laravel.Package{importer.New()},
-	})
+	}, laraveltest.Env(map[string]string{
+		"DATABASE_URL": "sqlite::memory:",
+	}), laraveltest.RefreshDatabase)
 	ctx := client.Context()
-	src := readertest.New(reader.Record{
-		Fields: map[string]reader.Value{"code": {Raw: "0007"}},
-	})
 
-	var code string
-	err := importer.From(ctx).Read(ctx, src, func(row reader.Record) error {
-		code = row.Fields["code"].Raw
-		return nil
-	})
-	if err != nil || code != "0007" {
-		t.Fatalf("code = %q, err = %v", code, err)
+	file := strings.NewReader("sku,stock\n0007,3\n")
+	src, err := csv.New(ctx, file, csv.Options{})
+	if err != nil {
+		t.Fatal(err)
 	}
+	run, err := importer.Stage(ctx, "store-1/acme", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := run.Rows(ctx, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Fields["sku"].Raw != "0007" {
+		t.Fatalf("unexpected rows: %v", rows)
+	}
+	t.Logf("Staged %d row with SKU %s", len(rows), rows[0].Fields["sku"].Raw)
 }
 ```
 
-In a handler, pass the request as the context. Commands and jobs can use the
-context Laravel provides. See the [SQLite catalog test](integration/catalog_test.go)
-for a six-record example that checks that reading leaves the catalog unchanged.
+Run `go test -v ./tests/importer -run '^TestStageCSV$'`. The log should
+contain `Staged 1 row with SKU 0007`. The leading zeros survive staging.
+
+### Register the package in your application
+
+Import `github.com/icansemiz/laravel-go-importer` in `bootstrap/app.go` and
+append `importer.New()` to the packages in your existing `laravel.Options`.
+
+```go
+Packages: []laravel.Package{importer.New()},
+```
+
+Keep your database driver registered and run `laravel migrate` before using
+`Stage`. For an example with a file on a Laravel disk, see
+[Stage a CSV file from Laravel Storage](#stage-a-csv-file-from-laravel-storage).
+To inspect a six-row file with one validation error and a repeated SKU,
+see the [catalog fixture](integration/testdata/catalog.csv) and
+[report example](#prepare-an-independent-report).
 
 ## Configure a record limit
 
@@ -142,8 +168,9 @@ func productProfile() importer.Profile[ProductInput] {
 
 The example uses `strings`, `go.laravel.com/validation`,
 `go.laravel.com/validation/rule` and the module's `transform` package alongside
-the imports above. In a function receiving a Laravel context, use the mapper
-with any `reader.Reader`.
+the imports above. For this in-memory example, also import
+`github.com/icansemiz/laravel-go-importer/reader` and its `readertest` subpackage.
+Use the mapper with any `reader.Reader` in a Laravel context.
 
 ```go
 mapper, err := productProfile().Bind(map[string]string{
@@ -383,6 +410,16 @@ Old previews lack the original source fields and cannot be reopened as staged
 sources. Restage from the original files. Expired legacy reports remain
 eligible for cleanup.
 
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Missing `importer_runs` or `importer_rows` | Register the package and migrate the same connection the worker uses. |
+| Header or field count error | Verify UTF-8, the delimiter and distinct nonblank header names. Quote values containing delimiters. |
+| `importer.ErrRunUnavailable` | Check scope, expiry and the original source ID. Reopen reports with the original input type. |
+| Unexpected validation failures | Read `report.Errors` and inspect the source record at that position. Check decimal separators, defaults and required fields. |
+| Disk usage grows with each preparation | Each report has its own rows. Review retention and schedule `importer:prune`. |
+
 ## Local checks
 
 ```sh
@@ -459,3 +496,17 @@ The CSV benchmark counts Laravel query events and samples Go heap allocations
 and SQLite file sizes every 100 queries and at completion. Samples may miss
 short peaks. Allow temporary disk space for the CSV, the staged source, the
 report and SQLite side files. The benchmarks clean up after a normal run.
+
+In three local runs with the three-column synthetic CSV, one million rows
+took a median of 60.57 seconds (54.33–64.18) from staging through reading
+the report. The median peak process RSS was 46.27 MiB, and the sampled
+SQLite files reached about 611 MiB. This used Go 1.27.0, SQLite 3.54.1,
+Linux amd64, an Intel Core i9-13900HX, NVMe storage and `GOMAXPROCS=6`.
+Wider records, extra reports, database settings and validation rules can
+change these figures substantially.
+
+## Project
+
+See [how to contribute](CONTRIBUTING.md), [security reporting](SECURITY.md)
+and the [MIT license](LICENSE.md). OpenAI Codex assisted with development,
+tests and documentation.
