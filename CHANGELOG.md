@@ -1,9 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.1.0 — 2026-12-17
 
-The first release is planned as `v0.1.0`. It targets Go 1.27 and Laravel for
-Go v0.3.0.
+First public release for Go 1.27 and Laravel for Go v0.3.0.
 
 ### Added
 

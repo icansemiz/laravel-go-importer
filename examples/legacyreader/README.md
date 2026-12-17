@@ -18,8 +18,8 @@ checkout so the example tests changes in the working tree. Run
 `bash scripts/check-consumer.sh` from the repository root to test a copy
 against an archive of the current commit without the replacement.
 
-After the first tag is available, copy this directory into a separate project.
-From that copy, switch to the tagged module and rerun the tests.
+To use the example in a separate project, copy this directory and run the
+following commands from that copy to switch to the tagged module.
 
 ```sh
 export GOWORK=off

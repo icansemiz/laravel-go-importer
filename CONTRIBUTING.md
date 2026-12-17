@@ -48,10 +48,10 @@ potential vulnerability.
    current commit locally, runs the README test in a fresh module and tests
    a copy of the external reader without its checkout replacement. It needs
    Bash, Git, zip and the dependency cache populated by the local checks.
-3. Update the README and the Unreleased section of [CHANGELOG.md](CHANGELOG.md)
-   for user-visible changes. Describe compatibility with existing readers,
-   profiles, saved data and reports. Document migration and recovery steps
-   for breaking changes.
+3. Update the README and [CHANGELOG.md](CHANGELOG.md) for user-visible
+   changes. Add an Unreleased section above the latest version if needed.
+   Describe compatibility with existing readers, profiles, saved data and
+   reports. Document migration and recovery steps for breaking changes.
 4. Keep each commit focused. Use an English imperative subject of at most
    72 characters in the form `type(scope): summary`, for example
    `fix(csv): preserve empty trailing fields`. Mark breaking changes with

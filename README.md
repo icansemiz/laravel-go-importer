@@ -7,7 +7,7 @@ reports with different column mappings, defaults, conversions, Laravel
 validation rules and optional duplicate keys. The application decides how
 to compare results with business data and where to write them.
 
-**Before the first release** — The built-in reader handles CSV.
+**v0.1.0** includes a CSV reader.
 You can [add a reader](#add-a-reader) for other formats. Staging and reports
 use the application's Laravel database connection. See the [tested database
 versions](#database-tests) and [release notes](CHANGELOG.md).
@@ -23,14 +23,12 @@ versions](#database-tests) and [release notes](CHANGELOG.md).
 
 ## Quick start
 
-Use Go 1.27 and `go.laravel.com` v0.3.0. To try the source before the first
-tag, put this checkout next to your Laravel Go application. From the
-application directory run `go work init . ../laravel-go-importer` or, if
-you already have a workspace, `go work use ../laravel-go-importer`.
+Use Go 1.27 and `go.laravel.com` v0.3.0. From your Laravel Go application
+directory, install the package.
 
-After the first tag is published, install it from the application directory
-with `go get github.com/icansemiz/laravel-go-importer@v0.1.0`. The tag is
-still pending.
+```sh
+go get github.com/icansemiz/laravel-go-importer@v0.1.0
+```
 
 ### Stage a file
 
@@ -403,9 +401,9 @@ Cleanup counts each expired source and report separately. Unfinished runs
 are skipped. After a process crash, confirm the worker has stopped before
 removing abandoned rows through their parent `importer_runs` record.
 
-**Pre-release API change** — The previous target comparison, approval and
-write APIs have been removed. Finish outstanding approvals on the old version
-before upgrading. Run the new forward migration with `laravel migrate`.
+**Upgrading from a development checkout** — The previous target comparison,
+approval and write APIs have been removed. Finish outstanding approvals
+using the old version. Run the new migration with `laravel migrate`.
 Old previews lack the original source fields and cannot be reopened as staged
 sources. Restage from the original files. Expired legacy reports remain
 eligible for cleanup.

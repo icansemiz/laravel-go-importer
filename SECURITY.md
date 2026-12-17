@@ -1,7 +1,6 @@
 # Security policy
 
-The first release is in development. Please identify the exact commit or
-module version you tested.
+Please identify the exact commit or module version you tested.
 
 ## Report a vulnerability
 
