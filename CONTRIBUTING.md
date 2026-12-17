@@ -20,6 +20,14 @@ problem. Keep credentials, business data, real exports and database dumps
 out of issues, logs and fixtures. Follow [SECURITY.md](SECURITY.md) for a
 potential vulnerability.
 
+## Try a local checkout
+
+For sibling application and package checkouts, run
+`go work init . ../laravel-go-importer` in the application directory, or
+`go work use . ../laravel-go-importer` in an existing workspace. Keep
+the application import path unchanged. Use `GOWORK=off` when testing the
+package independently.
+
 ## Choose where the change belongs
 
 - **Readers** implement [reader.Reader](reader/reader.go). Keep format parsing,
@@ -60,3 +68,12 @@ potential vulnerability.
 For a proposed format, describe a real use case with invented data and explain
 how the reader streams records and bounds memory. Discuss API changes before
 adding a new public dependency.
+
+## Commit messages
+
+To enable the [commit subject check](.githooks/commit-msg) for this checkout,
+run `git config --local core.hooksPath .githooks`. It accepts `feat`, `fix`,
+`perf`, `refactor`, `test`, `docs`, `build`, `ci`, `chore`, `style` and
+`revert`. Use a lowercase scope such as `csv`, `profile` or `storage` and
+omit the trailing period. Git-generated merge, revert and autosquash
+subjects are exempt.

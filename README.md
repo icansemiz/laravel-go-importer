@@ -1,7 +1,15 @@
 # Importer for Laravel Go
 
+[![Tests](https://github.com/icansemiz/laravel-go-importer/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/icansemiz/laravel-go-importer/actions/workflows/tests.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/icansemiz/laravel-go-importer.svg)](https://pkg.go.dev/github.com/icansemiz/laravel-go-importer)
+[![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)](go.mod)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE.md)
+[![Statement coverage on main](https://raw.githubusercontent.com/icansemiz/laravel-go-importer/badges/coverage.svg)](#local-checks)
+
 Importer is an independent community package for
-[Laravel for Go](https://github.com/laravel/go).
+[Laravel for Go](https://github.com/laravel/go). It registers with
+[`go.laravel.com`](https://github.com/laravel/go-framework) through
+[Laravel's package API](https://laravel.com/go/docs/packages).
 Stream a UTF-8 CSV file into a staging table. Prepare one or more typed
 reports with different column mappings, defaults, conversions, Laravel
 validation rules and optional duplicate keys. The application decides how
@@ -11,6 +19,8 @@ to compare results with business data and where to write them.
 You can [add a reader](#add-a-reader) for other formats. Staging and reports
 use the application's Laravel database connection. See the [tested database
 versions](#database-tests) and [release notes](CHANGELOG.md).
+
+[Quick start](#quick-start) · [CSV](#stage-a-csv-file-from-laravel-storage) · [Reports](#prepare-an-independent-report) · [Benchmarks](benchmarks/2026-12-16.md) · [Contributing](CONTRIBUTING.md)
 
 | Task | API |
 | --- | --- |
@@ -421,23 +431,28 @@ eligible for cleanup.
 ## Local checks
 
 ```sh
-go mod tidy -diff
-test -z "$(gofmt -l .)"
-go vet ./...
 (
     set -e
-    coverage=$(mktemp)
-    trap 'rm -f "$coverage"' EXIT
-    go test -race -count=1 -coverpkg=./... -coverprofile="$coverage" ./...
-    go tool cover -func="$coverage" | tail -1
+    export GOWORK=off
+    go mod tidy -diff
+    go -C examples/legacyreader mod tidy -diff
+    test -z "$(gofmt -l .)"
+    go vet ./...
+    go -C examples/legacyreader vet ./...
+    coverage=$(mktemp -d)
+    trap 'rm -r -- "$coverage"' EXIT
+    go test -race -count=1 -coverpkg=./... -coverprofile="$coverage/root.out" ./...
+    go -C examples/legacyreader test -race -count=1 -coverprofile="$coverage/reader.out" ./...
+    awk -f .github/scripts/coverage.awk "$coverage/root.out" "$coverage/reader.out"
 )
-GOWORK=off go -C examples/legacyreader test -race -count=1 -cover ./...
 ```
 
 Tests use isolated in-memory and file-backed SQLite databases, including
 [preparation in a second process](integration/persistence_test.go). No external
-service is required. Run the example command separately because the root
-`./...` pattern stops at nested module boundaries.
+service is required. The example runs separately because `./...` stops at
+nested module boundaries. CI requires 100% statement coverage across both
+modules. A block executed by multiple test binaries counts once. The README
+badge shows the measured result for `main`.
 
 ### Database tests
 
@@ -477,6 +492,9 @@ readable and the original fields remain intact. This example needs only
 the importer migrations.
 
 ### SQLite benchmarks
+
+See the [full benchmark report](benchmarks/2026-12-16.md) for phase timings,
+query counts, resource usage and reproduction instructions.
 
 ```sh
 go test ./integration -run '^$' -bench '^BenchmarkStageAndPage$' -benchtime=1x
