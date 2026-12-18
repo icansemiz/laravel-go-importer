@@ -24,7 +24,7 @@ following commands from that copy to switch to the tagged module.
 ```sh
 export GOWORK=off
 go mod edit -dropreplace=github.com/icansemiz/laravel-go-importer
-go mod edit -require=github.com/icansemiz/laravel-go-importer@v0.1.0
+go mod edit -require=github.com/icansemiz/laravel-go-importer@v0.2.0
 go mod tidy
 go test ./...
 ```

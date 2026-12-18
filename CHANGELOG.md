@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2.0 — 2026-12-18
 
 - Update the importer and the standalone reader example to `go.laravel.com` v0.4.0.
   Existing readers, profiles, staged data and reports stay compatible.

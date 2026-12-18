@@ -15,7 +15,7 @@ reports with different column mappings, defaults, conversions, Laravel
 validation rules and optional duplicate keys. The application decides how
 to compare results with business data and where to write them.
 
-**v0.1.0** includes a CSV reader.
+Importer includes a CSV reader.
 You can [add a reader](#add-a-reader) for other formats. Staging and reports
 use the application's Laravel database connection. See the [tested database
 versions](#database-tests) and [release notes](CHANGELOG.md).
@@ -33,18 +33,16 @@ versions](#database-tests) and [release notes](CHANGELOG.md).
 
 ## Quick start
 
-Use Go 1.27 or later. Install the latest tagged release from your Laravel Go
-application directory.
+Importer v0.2.0 requires Go 1.27 or later and `go.laravel.com` v0.4.0.
+If your application uses Laravel for Go v0.3.0, review the [Laravel upgrade guide](https://github.com/laravel/go-framework/blob/v0.4.0/docs/upgrade.md#v0-4-0)
+before updating. Run the following command from your application directory.
 
 ```sh
-go get github.com/icansemiz/laravel-go-importer@v0.1.0
+go get github.com/icansemiz/laravel-go-importer@v0.2.0
 ```
 
-The `main` branch and the [standalone reader example](examples/legacyreader)
-require `go.laravel.com` v0.4.0. The v0.1.0 tag declares v0.3.0 in
-[its go.mod](https://github.com/icansemiz/laravel-go-importer/blob/v0.1.0/go.mod).
-If your application uses v0.3.0, review the [Laravel upgrade guide](https://github.com/laravel/go-framework/blob/v0.4.0/docs/upgrade.md#v0-4-0)
-before switching to `main`.
+Upgrading from v0.1.0 requires no new importer migrations. You can reuse
+existing readers, profiles, staged data and reports.
 
 ### Stage a file
 
