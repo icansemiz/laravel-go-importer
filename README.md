@@ -33,12 +33,18 @@ versions](#database-tests) and [release notes](CHANGELOG.md).
 
 ## Quick start
 
-Use Go 1.27 and `go.laravel.com` v0.3.0. From your Laravel Go application
-directory, install the package.
+Use Go 1.27 or later. Install the latest tagged release from your Laravel Go
+application directory.
 
 ```sh
 go get github.com/icansemiz/laravel-go-importer@v0.1.0
 ```
+
+The `main` branch and the [standalone reader example](examples/legacyreader)
+require `go.laravel.com` v0.4.0. The v0.1.0 tag declares v0.3.0 in
+[its go.mod](https://github.com/icansemiz/laravel-go-importer/blob/v0.1.0/go.mod).
+If your application uses v0.3.0, review the [Laravel upgrade guide](https://github.com/laravel/go-framework/blob/v0.4.0/docs/upgrade.md#v0-4-0)
+before switching to `main`.
 
 ### Stage a file
 

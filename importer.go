@@ -34,7 +34,7 @@ func New(configure ...func(*Config)) laravel.Package {
 
 func (p provider) Register(app *laravel.Registrar) error {
 	cfg := Config{
-		MaxRecords: app.Env().Int("IMPORTER_MAX_RECORDS", 0),
+		MaxRecords: app.Env().Int("IMPORTER_MAX_RECORDS"),
 		Retention:  app.Env().Value("IMPORTER_RETENTION", 24*time.Hour, time.ParseDuration),
 	}
 	for _, configure := range p.configure {

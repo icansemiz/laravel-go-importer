@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Update the importer and the standalone reader example to `go.laravel.com` v0.4.0.
+  Existing readers, profiles, staged data and reports stay compatible.
+  No new database migration or configuration changes are required.
+
 ## v0.1.0 — 2026-12-17
 
 First public release for Go 1.27 and Laravel for Go v0.3.0.

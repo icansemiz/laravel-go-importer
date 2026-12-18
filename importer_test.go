@@ -24,6 +24,7 @@ func newApp(t testing.TB, with ...laraveltest.Option) *laraveltest.Client {
 }
 
 func TestLimitBelongsToEachLaravelApplication(t *testing.T) {
+	unlimited := newApp(t, laraveltest.Env(map[string]string{"IMPORTER_MAX_RECORDS": ""})).Context()
 	limited := newApp(t, laraveltest.Env(map[string]string{"IMPORTER_MAX_RECORDS": "1"})).Context()
 	other := laraveltest.New(t, laravel.Options{
 		Packages: []laravel.Package{importer.New(func(cfg *importer.Config) { cfg.MaxRecords = 2 })},
@@ -33,7 +34,12 @@ func TestLimitBelongsToEachLaravelApplication(t *testing.T) {
 		ctx   context.Context
 		count int
 		err   error
-	}{{limited, 1, importer.ErrRecordLimit}, {other, 2, nil}, {limited, 1, importer.ErrRecordLimit}} {
+	}{
+		{unlimited, 2, nil},
+		{limited, 1, importer.ErrRecordLimit},
+		{other, 2, nil},
+		{limited, 1, importer.ErrRecordLimit},
+	} {
 		src := readertest.New(reader.Record{}, reader.Record{})
 		calls := 0
 		err := importer.From(test.ctx).Read(test.ctx, src, func(reader.Record) error {
